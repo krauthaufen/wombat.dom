@@ -8,7 +8,7 @@ Prior art this builds on (2026-07, wombat.rendering session):
 - The asset + streaming loader exist in
   `wombat.rendering/examples/renderbench` (gz transfer + browser gunzip,
   per-district streaming, oct32/c4b packed attributes, arena pre-sizing).
-  Asset: `~/arcbench/pkg-linux/vienna/d01..d09` (53.07 M verts, 246,655
+  Asset: `/mnt/bulk/archive/arcbench/pkg-linux/vienna/d01..d09` (53.07 M verts, 246,655
   parts); v2 subset at `CadSceneDemo/assets/vienna_v2`.
 - Measured: RTX 5060 heap/baked 1.05× (packed); iPhone renders d1-9
   streamed at 40-60 fps.

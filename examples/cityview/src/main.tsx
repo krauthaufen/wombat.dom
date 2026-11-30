@@ -5,7 +5,7 @@
 // URL params:
 //   ?districts=N or ?districts=1,4,7   which districts to load (default 1)
 //
-// Data: /vienna/d01..d09 (symlinked from ~/arcbench/pkg-linux/vienna) —
+// Data: /vienna/d01..d09 (symlinked from /mnt/bulk/archive/arcbench/pkg-linux/vienna) —
 // oct32 normals + decoupled C4b colors, expanded to f32 on load (the
 // desktop demo path; packed BufferViews are the phone-scale follow-up).
 
