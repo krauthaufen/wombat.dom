@@ -1,0 +1,111 @@
+// A DOM participant gets a pointer's events in the order they came. A participant that claims the pointer on its
+// press gets the moves after the claim straight away, skipping the scene pick; a move dispatched before the claim is
+// still waiting for its pick then, and must not be overtaken (a drag handler applies each move against the last one it
+// saw, so the drag would end at the overtaken move).
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { Trafo3d } from "@aardworx/wombat.base";
+
+import { RegionRouter } from "../src/eventRouter.js";
+import { PickDispatcher, type DomParticipantHandle } from "../src/scene/picking/dispatcher.js";
+import { PickRegistry } from "../src/scene/picking/registry.js";
+import { noPixel } from "./pickArgminTestUtil.js";
+import type { PickArgminResult } from "../src/scene/picking/pickArgminCompute.js";
+
+function pointer(el: Element, type: string, x: number, button = 1): void {
+  const Ctor = (globalThis as { PointerEvent?: typeof PointerEvent }).PointerEvent
+            ?? (globalThis as { MouseEvent: typeof MouseEvent }).MouseEvent;
+  const ev = new Ctor(type, { clientX: x, clientY: 10, bubbles: true, cancelable: true, button }) as PointerEvent;
+  Object.defineProperty(ev, "pointerId", { value: 1, configurable: true });
+  Object.defineProperty(ev, "pointerType", { value: "mouse", configurable: true });
+  el.dispatchEvent(ev);
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
+/** root > canvas with a router and the dispatcher in region mode, whose picks settle when the test says (`picks[i]`
+ *  settles the i-th pick, a miss). One participant claims the pointer on its press, as a capturing press listener
+ *  does, and logs what it gets. */
+function harness() {
+  const root = document.createElement("div");
+  const canvas = document.createElement("canvas");
+  canvas.width = 200; canvas.height = 100;
+  canvas.getBoundingClientRect = (): DOMRect => {
+    const r = { x: 0, y: 0, top: 0, left: 0, right: 200, bottom: 100, width: 200, height: 100 };
+    return { ...r, toJSON: () => r } as DOMRect;
+  };
+  root.appendChild(canvas);
+  document.body.appendChild(root);
+  const router = new RegionRouter(root);
+  const d = new PickDispatcher(new PickRegistry(), () => Trafo3d.identity, () => Trafo3d.identity, () => canvas.getBoundingClientRect());
+  const picks: Array<() => void> = [];
+  const resolvePixel = (): Promise<PickArgminResult | undefined> =>
+    new Promise((resolve) => { picks.push(() => resolve(noPixel())); });
+  d.attach(canvas, resolvePixel, { region: router });
+  const seen: string[] = [];
+  const log = (name: string) => (e: Event): void => { seen.push(`${name} ${(e as PointerEvent).clientX}`); };
+  let handle: DomParticipantHandle | undefined;
+  handle = d.registerDomParticipant({
+    bubble: {
+      pointerdown: (e) => { log("down")(e); handle?.capturePointer((e as PointerEvent).pointerId); },
+      pointermove: log("move"),
+      pointerup: log("up"),
+      pointercancel: log("cancel"),
+    },
+  });
+  return { canvas, picks, seen };
+}
+
+afterEach(() => { vi.useRealTimers(); document.body.innerHTML = ""; });
+
+describe("a DOM participant keeps a pointer's event order", () => {
+  it("a move after the press's claim waits for a move before it whose pick is still on its way", async () => {
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    pointer(canvas, "pointermove", 10);
+    picks[0]!();
+    await flush();
+    expect(seen).toEqual(["down 0"]);
+    pointer(canvas, "pointermove", 20);
+    picks[1]!();
+    await flush();
+    expect(seen).toEqual(["down 0", "move 10", "move 20"]);
+  });
+
+  it("a claimed move with nothing pending before it is delivered inside its own dispatch", async () => {
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    picks[0]!();
+    await flush();
+    pointer(canvas, "pointermove", 20);
+    expect(seen).toEqual(["down 0", "move 20"]);
+  });
+
+  it("a pick that never settles holds the moves after it for the cap only", async () => {
+    vi.useFakeTimers();
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    pointer(canvas, "pointermove", 10);
+    picks[0]!();
+    await flush();
+    pointer(canvas, "pointermove", 20);
+    await flush();
+    expect(seen).toEqual(["down 0"]);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(seen).toEqual(["down 0", "move 20"]);
+  });
+
+  it("a cancel waits for the moves before it", async () => {
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    pointer(canvas, "pointermove", 10);
+    picks[0]!();
+    await flush();
+    pointer(canvas, "pointercancel", 10);
+    picks[1]!();
+    await flush();
+    expect(seen).toEqual(["down 0", "move 10", "cancel 10"]);
+  });
+});
