@@ -211,8 +211,12 @@ interface LastMoveInfo {
  *
  * Tap is decided purely at pointerup (net displacement + duration —
  * Aardvark parity); mid-press movement only cancels the long-press timer.
+ * A press is timed by its pointer events' timeStamp, not by when their
+ * handlers run: a handler waits for its event's pick, and with slow picks
+ * a quick click would otherwise count as too long to tap.
  */
 interface PressState {
+  /** The pointerdown event's timeStamp. */
   readonly downAt: number;
   readonly downX: number;
   readonly downY: number;
@@ -1028,7 +1032,7 @@ export class PickDispatcher implements SceneEventDispatch {
       // scope); tap works (it uses the live hit at pointerup).
       const ownId = this.isForeign(hit) ? 0 : (hitScope?.pickId ?? 0);
       const press: PressState = {
-        downAt: Date.now(),
+        downAt: ev.timeStamp,
         downX: cssX,
         downY: cssY,
         hitPickId: ownId,
@@ -1036,6 +1040,7 @@ export class PickDispatcher implements SceneEventDispatch {
         dragging: false,
         dragScopeId: ownId,
       };
+      // The long press counts from the press itself: this handler ran once the down's pick resolved.
       press.longPressTimer = setTimeout(() => {
         const cur = this.presses.get(pointerId);
         if (cur === undefined || cur !== press) return;
@@ -1046,7 +1051,7 @@ export class PickDispatcher implements SceneEventDispatch {
         if (lpScope === undefined || !AVal.force(lpScope.active) || lpScope.pickThrough) return;
         const lpModeB = this.registry.modeOf(lpScope.pickId) === "B";
         this.dispatchSynthetic("OnLongPress", ev, cssX, cssY, lpScope, lpModeB, hit?.viewPos, undefined, hit?.camera);
-      }, this.tLongPress);
+      }, Math.max(0, this.tLongPress - (performance.now() - ev.timeStamp)));
       this.presses.set(pointerId, press);
     } else if (kind === "OnPointerMove") {
       this.checkPressMove(pointerId, cssX, cssY);
@@ -1071,11 +1076,11 @@ export class PickDispatcher implements SceneEventDispatch {
       if (kind === "OnPointerUp") {
         const press = this.presses.get(pointerId);
         if (press !== undefined) {
-          const dt = Date.now() - press.downAt;
+          const dt = ev.timeStamp - press.downAt;
           const mdx = cssX - press.downX;
           const mdy = cssY - press.downY;
           if (dt <= this.tTapMaxDuration && mdx * mdx + mdy * mdy <= this.tTapMaxMove * this.tTapMaxMove) {
-            this.lastTap = { at: Date.now(), x: press.downX, y: press.downY, pickId: 0 };
+            this.lastTap = { at: ev.timeStamp, x: press.downX, y: press.downY, pickId: 0 };
           }
         }
         this.cancelPress(pointerId);
@@ -1126,7 +1131,7 @@ export class PickDispatcher implements SceneEventDispatch {
       const press = this.presses.get(pointerId);
       this.cancelPress(pointerId);
       if (press === undefined) return;
-      const dt = Date.now() - press.downAt;
+      const dt = ev.timeStamp - press.downAt;
       if (dt > this.tTapMaxDuration) return;
       const mdx = cssX - press.downX;
       const mdy = cssY - press.downY;
@@ -1138,7 +1143,7 @@ export class PickDispatcher implements SceneEventDispatch {
 
       // Double-tap (Aardvark parity): tap-to-tap gap <= DOUBLE_TAP_GAP_MS,
       // down positions within DOUBLE_TAP_MOVE_PX. No pickId requirement.
-      const now = Date.now();
+      const now = ev.timeStamp;
       const prev = this.lastTap;
       if (prev !== undefined && now - prev.at <= this.tDoubleTapGap) {
         const dx = press.downX - prev.x;
