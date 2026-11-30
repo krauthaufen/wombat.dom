@@ -55,6 +55,7 @@ import type {
 } from "./sg.js";
 import { RenderPass, autoIntersectable, isAutoIntersectable } from "./sg.js";
 import type { SceneEventKind } from "./picking/sceneEvent.js";
+import { checkCameraUniform } from "./cameraUniformWarning.js";
 import { box as boxLeaf, quad as quadLeaf, type BoxOptions, type QuadOptions } from "./primitives.js";
 import {
   getTetrahedronGeometry, getWireTetrahedronGeometry,
@@ -147,6 +148,7 @@ function uniformBag(entries: Record<string, unknown | aval<unknown>>): UniformBa
     const binding: aval<unknown> = isDerivedRule(v) || isAValRuntime(v)
       ? (v as aval<unknown>)
       : AVal.constant(v);
+    checkCameraUniform(k);
     map = map.add(k, binding);
   }
   return { kind: "Static", entries: map };

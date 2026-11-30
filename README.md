@@ -109,6 +109,12 @@ handle.dispose();
 adaptive readers, and removes everything this mount put into the
 DOM.
 
+## Writing scenes
+
+One leaf per thing: the renderer batches, shares data, derives the camera
+trafos on the GPU and picks per leaf. Read [docs/heap.md](docs/heap.md)
+before writing scene code.
+
 ## Scene roadmap
 
 The `@aardworx/wombat.dom/scene` subpath shipped in milestones. Status

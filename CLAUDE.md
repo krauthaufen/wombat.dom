@@ -28,6 +28,16 @@ Scene-layer status is listed in `README.md §Scene roadmap` and
 `TODO.md`. Code lives in `src/scene/`. Cross-repo status:
 `~/claude/wombat-todo.md`.
 
+## Writing scene code: one leaf per thing
+
+**Read `docs/heap.md` before writing or reviewing scene code.** The
+renderer batches plain leaves by itself: a thing in the model is one
+`<Sg>` node with its own `Trafo`, `Uniform` and handlers, and a
+collection is `things.map(node)`. Do not merge geometry, build instance
+buffers for things a user can click, pass camera matrices through
+`Uniform` (the console warns, see `src/scene/cameraUniformWarning.ts`),
+or write picking by hand.
+
 ## Tooling
 
 - `npm test` — vitest with `happy-dom`, smoke + binding tests.

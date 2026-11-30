@@ -204,6 +204,7 @@ export {
 } from "./primitives.js";
 
 export { DefaultSurfaces } from "./defaultSurfaces.js";
+export { setCameraUniformWarning } from "./cameraUniformWarning.js";
 
 export {
   SgText,

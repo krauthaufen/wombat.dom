@@ -34,7 +34,7 @@ export default defineConfig({
     },
   },
   test: {
-    include: ["tests-browser/**/*.test.ts"],
+    include: ["tests-browser/**/*.test.ts", "tests-browser/**/*.test.tsx"],
     browser: {
       enabled: true,
       provider: "playwright",
