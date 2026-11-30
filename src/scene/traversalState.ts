@@ -181,6 +181,20 @@ function composeTrafoArray(arr: ReadonlyArray<Trafo3d | aval<Trafo3d>>): aval<Tr
 /** Compose two `aval<Trafo3d>` per scope-descent rule: child applies first, parent last. */
 export function composeModel(parent: aval<Trafo3d>, child: aval<Trafo3d>): aval<Trafo3d> {
   // child.mul(parent) === "first child, then parent" — see header.
+  // One changing side over a constant other (a leaf's own trafo under a
+  // static parent, per leaf): a plain map over the changing side — the
+  // same value, without the argument plumbing `zip(...).map` builds
+  // around a constant input (three arrays and two closures per aval).
+  if (parent.isConstant && !child.isConstant) {
+    // Why force here: constant — immutable by definition.
+    const p = parent.force();
+    return child.map((c) => c.mul(p));
+  }
+  if (child.isConstant && !parent.isConstant) {
+    // Why force here: constant — immutable by definition.
+    const c = child.force();
+    return parent.map((p) => c.mul(p));
+  }
   return AVal.zip(child, parent).map((c, p) => c.mul(p));
 }
 
