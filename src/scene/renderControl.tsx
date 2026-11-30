@@ -464,9 +464,14 @@ async function initialise(
         requiredLimits.maxBufferSize = wantBuffer;
       }
     }
-    device = await adapter.requestDevice(
-      Object.keys(requiredLimits).length > 0 ? { requiredLimits } : {},
-    );
+    // A draw's depth clamp needs depth-clip-control (wombat.rendering leaves
+    // the clamp out on a device without it); ask where the adapter has it.
+    const requiredFeatures: GPUFeatureName[] =
+      adapter.features.has("depth-clip-control") ? ["depth-clip-control"] : [];
+    device = await adapter.requestDevice({
+      ...(Object.keys(requiredLimits).length > 0 ? { requiredLimits } : {}),
+      ...(requiredFeatures.length > 0 ? { requiredFeatures } : {}),
+    });
     if (scope.isDisposed) { device.destroy(); return; }
     // Pin the adapter to the device: Chrome/Dawn drops the wgpu
     // instance when the LAST JS reference to the GPUAdapter is
