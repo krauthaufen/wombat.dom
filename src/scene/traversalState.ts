@@ -70,6 +70,63 @@ import type {
   TrafoValue,
 } from "./sg.js";
 import type { LeafPickEntry } from "./picking/registry.js";
+import {
+  anchoredTrafoRules, anchoredModelTrafo, ANCHOR_LEAF, ANCHOR_INNER_LEAF, ANCHOR_SCALE_LEAF,
+  type AnchoredKind, type DerivedRule,
+} from "@aardworx/wombat.rendering/runtime";
+
+/**
+ * A `Billboard` / `PixelScale` scope the state is under (see
+ * `TraversalState.pushAnchor`). While set, the state's `_modelU` /
+ * `modelChain` hold only the trafos INSIDE the scope.
+ */
+export interface AnchorState {
+  readonly kind: AnchoredKind;
+  /** The model trafo accumulated above the scope (lazy, like `model`). */
+  readonly outer: () => aval<Trafo3d>;
+  /** Framebuffer pixels per model unit, for the pixel kinds. */
+  readonly pixel: aval<number> | undefined;
+}
+
+/** A model chain under a `Billboard` / `PixelScale` scope: the trafos inside the scope, and the scope. */
+type AnchoredChain = readonly aval<Trafo3d>[] & { anchor?: AnchorState };
+function anchoredChain(chain: aval<Trafo3d>[], anchor: AnchorState): readonly aval<Trafo3d>[] {
+  (chain as aval<Trafo3d>[] & { anchor?: AnchorState }).anchor = anchor;
+  return chain;
+}
+
+const IDENTITY_TRAFO: aval<Trafo3d> = AVal.constant(Trafo3d.identity);
+
+/** The local-to-world trafo of an anchored subtree, in doubles (the renderer's rules through its interpreter). */
+function anchoredWorld(kind: AnchoredKind, view: Trafo3d, proj: Trafo3d, outer: Trafo3d, inner: Trafo3d, scale: Trafo3d): Trafo3d {
+  const m = anchoredModelTrafo(kind, (name) =>
+    name === "View" ? view : name === "Proj" ? proj : name === ANCHOR_LEAF ? outer : name === ANCHOR_INNER_LEAF ? inner
+    : name === ANCHOR_SCALE_LEAF ? scale : undefined);
+  return Trafo3d.fromMatrices(m.forward, m.backward);
+}
+
+// `BillboardScale`: 2 * pixels / viewport height as a scaling trafo, one
+// aval per (viewport, size) so every scope of one size under one viewport
+// shares one constituent on the GPU.
+const _anchorScaleByNumber = new WeakMap<object, Map<number, aval<Trafo3d>>>();
+const _anchorScaleByAval = new WeakMap<object, WeakMap<object, aval<Trafo3d>>>();
+function anchorScale(viewport: aval<{ width: number; height: number }>, pixel: aval<number>): aval<Trafo3d> {
+  const scaling = (v: { height: number }, n: number): Trafo3d => Trafo3d.scaling(2 * n / Math.max(v.height, 1));
+  if (pixel.isConstant) {
+    // AVal.force OK: isConstant
+    const n = pixel.force();
+    let byN = _anchorScaleByNumber.get(viewport);
+    if (byN === undefined) { byN = new Map(); _anchorScaleByNumber.set(viewport, byN); }
+    let a = byN.get(n);
+    if (a === undefined) { a = AVal.map(viewport, (v: { height: number }) => scaling(v, n)); byN.set(n, a); }
+    return a;
+  }
+  let byA = _anchorScaleByAval.get(viewport);
+  if (byA === undefined) { byA = new WeakMap(); _anchorScaleByAval.set(viewport, byA); }
+  let a = byA.get(pixel);
+  if (a === undefined) { a = AVal.zip(viewport, pixel).map((v, n) => scaling(v, n)); byA.set(pixel, a); }
+  return a;
+}
 
 // ---------------------------------------------------------------------------
 // Helpers — value-or-aval normalisation
@@ -216,6 +273,7 @@ export class UniformScopeChain {
 export class TraversalState implements IUniformProvider {
   /** Local-to-world model trafo. Starts at identity. */
   get model(): aval<Trafo3d> {
+    if (this.anchor !== undefined) return this.modelLazy()();
     const u = this._modelU;
     return typeof u === "function" ? u() : u;
   }
@@ -225,9 +283,39 @@ export class TraversalState implements IUniformProvider {
   modelLazy(): () => aval<Trafo3d> {
     if (this._modelLazyMemo === undefined) {
       const u = this._modelU;
-      this._modelLazyMemo = typeof u === "function" ? u : () => u;
+      const anchor = this.anchor;
+      if (anchor !== undefined) {
+        // Under a Billboard / PixelScale scope the local-to-world trafo
+        // depends on the camera. The renderer derives it on the GPU; this
+        // CPU twin (the same rules, in doubles) is for what happens outside
+        // it — event coordinates, a classic-path uniform — and is built
+        // and evaluated only when one of those asks.
+        const view = this.view, proj = this.proj, viewport = this.viewport;
+        let cache: aval<Trafo3d> | undefined;
+        this._modelLazyMemo = () => {
+          if (cache === undefined) {
+            const inner = typeof u === "function" ? u() : u;
+            const scale = anchor.pixel !== undefined ? anchorScale(viewport, anchor.pixel) : IDENTITY_TRAFO;
+            const kind = anchor.kind;
+            cache = AVal.zip(view, proj, anchor.outer(), inner, scale).map((v, p, a, i, k) => anchoredWorld(kind, v, p, a, i, k));
+          }
+          return cache;
+        };
+      } else {
+        this._modelLazyMemo = typeof u === "function" ? u : () => u;
+      }
     }
     return this._modelLazyMemo;
+  }
+  /**
+   * The `Billboard` / `PixelScale` scope this state is under, if any.
+   * Kept on the model chain (which starts again at the scope and is
+   * copied by every trafo scope below it) and not in a field of its own: a
+   * state is retained per scope of every leaf of a scene, and a field
+   * would cost every one of them for a scope few leaves are under.
+   */
+  get anchor(): AnchorState | undefined {
+    return (this.modelChain as AnchoredChain).anchor;
   }
   /**
    * The accumulated `Model` ancestor trafo chain (root→leaf), one entry per
@@ -528,6 +616,9 @@ export class TraversalState implements IUniformProvider {
     } else {
       modelChain = [composed, ...prev];
     }
+    // (the chain carries the Billboard / PixelScale scope it is under)
+    const anchor = (prev as AnchoredChain).anchor;
+    if (anchor !== undefined) anchoredChain(modelChain as aval<Trafo3d>[], anchor);
     // Lazy composite: capture the PARENT's model union (not the state)
     // and memoize per level so repeated pulls share one aval identity.
     const parentU = this._modelU;
@@ -542,6 +633,34 @@ export class TraversalState implements IUniformProvider {
     return this.with({
       model: lazyModel,
       modelChain,
+    });
+  }
+
+  /**
+   * `<Sg Billboard>` / `<Sg PixelScale={n}>` scope. The subtree is anchored
+   * at the origin of the model trafo accumulated so far: that trafo becomes
+   * the anchor, and `model` / `modelChain` start again at identity for the
+   * trafos inside the scope. The leaves' model-dependent uniforms are then
+   * derived-uniform RULES (`tryGetRule` / `tryGet`): the renderer computes
+   *   ModelViewTrafo = F(View · anchor) · inner
+   * and its relatives on the GPU, where F replaces the anchor's rotation
+   * (`face`) and / or scale (`pixel`) as seen from the camera.
+   *
+   * Inside a scope that is already anchored the two only add up (a
+   * `PixelScale` in a `Billboard` gives both): the anchor stays the outer
+   * scope's, trafos between the two count as inside.
+   */
+  pushAnchor(face: boolean, pixel: aval<number> | undefined): TraversalState {
+    const prev = this.anchor;
+    const facing = face || (prev !== undefined && prev.kind !== "pixel");
+    const px = pixel ?? prev?.pixel;
+    const kind: AnchoredKind = px === undefined ? "face" : facing ? "facePixel" : "pixel";
+    if (prev !== undefined) {
+      return this.with({ model: this._modelU, modelChain: anchoredChain(this.modelChain.slice(), { kind, outer: prev.outer, pixel: px }) });
+    }
+    return this.with({
+      model: IDENTITY_TRAFO,
+      modelChain: anchoredChain([], { kind, outer: this.modelLazy(), pixel: px }),
     });
   }
 
@@ -884,9 +1003,32 @@ export class TraversalState implements IUniformProvider {
   // out into `RenderObject.textures`/`samplers` by `splitTexturesFromUniforms`).
   // -------------------------------------------------------------------------
 
+  /**
+   * The derived-uniform rule for `name`, without building anything: under a
+   * `Billboard` / `PixelScale` scope the model-dependent trafos are rules
+   * (shared objects, one set per kind). The heap asks here for the standard
+   * trafo names instead of pulling a CPU value through `tryGet`.
+   */
+  tryGetRule(name: string): DerivedRule | undefined {
+    const anchor = this.anchor;
+    if (anchor === undefined) return undefined;
+    const rule = anchoredTrafoRules(anchor.kind).get(name);
+    // (a uniform scope's own entry for the name stays what the leaf gets)
+    return rule !== undefined && this.uniforms.tryFind(name) === undefined ? rule : undefined;
+  }
+
   tryGet(name: string): aval<unknown> | undefined {
     const u = this.uniforms.tryFind(name);
     if (u !== undefined) return u;
+    const anchor = this.anchor;
+    if (anchor !== undefined) {
+      const rule = anchoredTrafoRules(anchor.kind).get(name);
+      if (rule !== undefined) return rule as unknown as aval<unknown>;
+      // the rules' leaves
+      if (name === ANCHOR_LEAF) return anchor.outer();
+      if (name === ANCHOR_INNER_LEAF) { const i = this._modelU; return typeof i === "function" ? i() : i; }
+      if (name === ANCHOR_SCALE_LEAF) return anchor.pixel !== undefined ? anchorScale(this.viewport, anchor.pixel) : undefined;
+    }
     if (name === "ViewLightLocation") return viewLightLocation(this.uniforms.tryFind("LightLocation"), this.view);
     return this.tryGetAutoUniform(name);
   }

@@ -472,6 +472,8 @@ function walk(node: SgNode, out: WalkOut): void {
       // Encode kind + each non-child own property generically.
       const rec = node as unknown as Record<string, unknown>;
       if (node.kind === "View" || node.kind === "Proj") { out.hasCamera = true; out.fastRowSafe = false; }
+      // (a Billboard / PixelScale scope: the leaf's trafos are rules over the anchor — classic)
+      if (node.kind === "Anchor") out.fastRowSafe = false;
       parts.push(`${node.kind}(`);
       const keys = Object.keys(rec).filter((k) => k !== "kind" && k !== "child").sort();
       const holesBefore = holes.length;
@@ -767,6 +769,7 @@ export function sgSourceOf(node: unknown): string | undefined {
 export type RowBailReason =
   | "dynamic-uniform-bag"
   | "camera-scope-in-row"
+  | "anchored-scope"
   | "mixed-plan-group"
   | "auto-uniforms-off"
   | "multi-leaf-subtree"
@@ -848,6 +851,7 @@ const HINTS: Record<RowBailReason, string> = {
   "mixed-plan-group": "children with a second template/effect in one collection lower classically — split the collection per shape (v1: one row set per group)",
   "auto-uniforms-off": "autoUniforms:false disables the derivations rows rely on",
   "camera-scope-in-row": "a Sg.View / Sg.Proj inside each child — put the camera ONCE above the collection, or accept the classic lowering",
+  "anchored-scope": "a Billboard / PixelScale scope around or inside each child — its leaves take their trafos from rules over the anchor and lower classically",
   "multi-leaf-subtree": "children lowering to several leaves aren't rows — split the collection so each child is one leaf",
   "per-leaf-effect-scope": "Sg.Effect applied per child — apply it ONCE above the collection",
   "staging-failed": "staging threw (internal — please report)",

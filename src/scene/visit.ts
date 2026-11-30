@@ -79,6 +79,9 @@ export function forEachLeaf(
     case "PickPriority":
       forEachLeaf(node.child, state.pushPickPriority(node.value), visit);
       return;
+    case "Anchor":
+      forEachLeaf(node.child, state.pushAnchor(node.face, node.pixel), visit);
+      return;
     case "PickTag":
       forEachLeaf(node.child, state.pushPickTag(node.value), visit);
       return;

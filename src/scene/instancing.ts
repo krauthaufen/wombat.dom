@@ -84,7 +84,7 @@ export function validateInstancingSubtree(child: SgNode): void {
       // change as far as instancing validation cares.
       case "Trafo": case "Shader": case "Uniform": case "BlendMode":
       case "Cursor": case "PickThrough": case "Intersectable":
-      case "PixelSnapRadius": case "On": case "Active":
+      case "PixelSnapRadius": case "On": case "Active": case "Anchor":
       case "View": case "Proj":
       case "DepthTest": case "DepthMask": case "DepthBias": case "DepthClamp":
       case "CullMode": case "FrontFace": case "FillMode":

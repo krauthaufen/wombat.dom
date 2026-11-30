@@ -62,7 +62,7 @@ import type {
   ModeValue,
   SgLeaf, SgNode, TrafoValue,
 } from "./sg.js";
-import { materializeRowSg } from "./sg.js";
+import { materializeRowSg, isAutoIntersectable } from "./sg.js";
 import { LiveSet, LoweringScope, NOOP_DISPOSE, collect, own, probeDelay } from "./lifetime.js";
 import { TraversalState, UniformScopeChain, composeTrafoValue } from "./traversalState.js";
 import { applyInstancing, validateInstancingSubtree } from "./instancing.js";
@@ -563,6 +563,8 @@ function lower(
 
     case "PickPriority":
       return lower(node.child, state.pushPickPriority(node.value), opts);
+    case "Anchor":
+      return lower(node.child, state.pushAnchor(node.face, node.pixel), opts);
 
     case "PickTag":
       return lower(node.child, state.pushPickTag(node.value), opts);
@@ -683,6 +685,15 @@ function lower(
       // draws), then push the scope. `lowerLeaf` consults the
       // accumulated `state.instancing` and applies the rewrite.
       validateInstancingSubtree(node.child);
+      if (state.anchor !== undefined) {
+        // The instancing rewrite composes the instances' trafos with the
+        // scope's model on the CPU; under an anchored scope that model
+        // depends on the camera.
+        throw new Error(
+          "Sg.Instanced inside a Billboard / PixelScale scope is not supported. " +
+          "Put plain leaves under the scope (they batch by themselves), or the scope inside each instance's subtree.",
+        );
+      }
       return lower(node.child, state.pushInstancing(node), opts);
   }
 }
@@ -724,6 +735,26 @@ const _NOOP_DISPOSE = NOOP_DISPOSE;
 // the same `deriveAutoUniform` code path the state uses. Anything
 // ineligible keeps the classic result untouched — correctness never
 // depends on staging.
+let _warnedAnchoredIntersectable = false;
+/**
+ * An `Intersectable` under a Billboard / PixelScale scope is not handed to
+ * the BVH: its trafo follows the camera, and keeping a BVH entry right
+ * would mean recomputing it on the CPU for every such leaf on every camera
+ * move. The leaf is still picked by pixel, where it is drawn. Says so once.
+ */
+function anchoredIntersectable(state: TraversalState): boolean {
+  if (state.anchor === undefined) return false;
+  // (one a primitive attached by itself is dropped quietly)
+  if (!_warnedAnchoredIntersectable && state.intersectable !== undefined && !isAutoIntersectable(state.intersectable)) {
+    _warnedAnchoredIntersectable = true;
+    console.warn(
+      "[wombat.dom] Sg.Intersectable inside a Billboard / PixelScale scope is ignored: the subtree's trafo follows " +
+      "the camera, so it is picked by pixel (where it is drawn) and not by ray cast. Ray queries (sceneQuery) do not see it.",
+    );
+  }
+  return true;
+}
+
 let _rowLowering = true;
 /** TEST-ONLY: toggle row lowering to compare against the classic path. */
 export function __setRowLowering(enabled: boolean): void {
@@ -1046,7 +1077,10 @@ function lowerGroupEntry(
   // and its pick context captured, plan-matched children are
   // constructed straight from (template, holes) — no classic walk, no
   // per-row scope literals, no discarded RenderObject.
-  if (_rowLowering && anchors.primary.plan !== undefined) {
+  // (Rows read their trafos from the plan's shared parent and their own
+  // trafo holes: a row under, or holding, a Billboard / PixelScale scope is
+  // lowered classically.)
+  if (_rowLowering && anchors.primary.plan !== undefined && state.anchor === undefined) {
     try {
       // Pre-staged rows (rowWrap / the M3 construction bypass) carry
       // their (template, holes) — no tree exists and no restage runs.
@@ -1096,12 +1130,16 @@ function lowerGroupEntry(
   // rare, pass-level. (Pass-level INJECTED uniforms are plan state:
   // the OIT build's rows lower like any others.)
   if (opts.autoUniforms === false) { recordRowBail("auto-uniforms-off", undefined, src); return classic(); }
+  if (state.anchor !== undefined) { recordRowBail("anchored-scope", undefined, src); return classic(); }
   try {
     const staged = stageNode(real);
     if (staged.template.hasDynamicUniforms) { recordRowBail("dynamic-uniform-bag", undefined, src); return classic(); }
     // A camera scope inside the shape: the classic RO already has that
     // camera's trafos; a row would read its parent's.
     if (staged.template.hasCamera) { recordRowBail("camera-scope-in-row", undefined, src); return classic(); }
+    // A Billboard / PixelScale scope inside the shape: its leaf's trafos are
+    // rules over the anchor, which a row's provider does not know.
+    if (staged.template.key.includes("Anchor(")) { recordRowBail("anchored-scope", undefined, src); return classic(); }
     const obj = t.object as RenderObject & { uniforms: IUniformProvider };
     const plan = getPlan(
       staged.template, state, obj.effect,
@@ -1730,7 +1768,7 @@ function lowerLeaf(
       pickPriority: state.pickPriority,
       canFocus: state.canFocus,
       pickPath,
-      ...(state.intersectable !== undefined ? { intersectable: state.intersectable } : {}),
+      ...(state.intersectable !== undefined && !anchoredIntersectable(state) ? { intersectable: state.intersectable } : {}),
       ...(composed.choice.final === "FinalPortal" && state.pickSubContext !== undefined
         ? { pickSubContext: state.pickSubContext } : {}),
     };
@@ -1976,7 +2014,10 @@ function buildRenderObject(
     // composes per-RO Model on the GPU (a shared root trafo over N descendants
     // stays O(1) on the CPU). The legacy path ignores this and uses the eager
     // `ModelTrafo` uniform instead.
-    ...(state.modelChain.length > 0 ? { modelChain: state.modelChain } : {}),
+    // (Under a Billboard / PixelScale scope the chain holds only the trafos
+    // inside the scope, and the leaf's trafos are rules over their product:
+    // no chain for the heap to compose into a `Model` nobody reads.)
+    ...(state.modelChain.length > 0 && state.anchor === undefined ? { modelChain: state.modelChain } : {}),
     // Route any derived-mode rule the traversal accumulated onto the
     // RO so the heap path picks it up. The heap runtime evaluates the
     // rule's CPU closure (or runs the GPU kernel if the rule carries
@@ -2173,6 +2214,10 @@ class UnionOf2 implements IUniformProvider {
   ) {}
   tryGet(name: string): aval<unknown> | undefined {
     return this.a.tryGet(name) ?? this.b.tryGet(name);
+  }
+  /** A rule either side has for the name (see `TraversalState.tryGetRule`). */
+  tryGetRule(name: string): unknown {
+    return this.a.tryGetRule?.(name) ?? this.b.tryGetRule?.(name);
   }
   *names(): Iterable<string> {
     yield* this.a.names();

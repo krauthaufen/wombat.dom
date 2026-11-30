@@ -53,7 +53,7 @@ import type {
   TrafoValue,
   UniformBag,
 } from "./sg.js";
-import { RenderPass } from "./sg.js";
+import { RenderPass, autoIntersectable, isAutoIntersectable } from "./sg.js";
 import type { SceneEventKind } from "./picking/sceneEvent.js";
 import { box as boxLeaf, quad as quadLeaf, type BoxOptions, type QuadOptions } from "./primitives.js";
 import {
@@ -182,12 +182,26 @@ function intersectable(value: IIntersectable | aval<IIntersectable>): (child: Sg
   const i: aval<IIntersectable> = isAValRuntime(value)
     ? value as aval<IIntersectable>
     : AVal.constant(value as IIntersectable);
+  if (isAutoIntersectable(value)) autoIntersectable(i);
   return (child: SgNode): SgNode => ({ kind: "Intersectable", intersectable: i, child });
 }
 
 function pickTag(value: unknown): (child: SgNode) => SgNode {
   return (child: SgNode): SgNode => ({ kind: "PickTag", value, child });
 }
+
+/**
+ * `Billboard` / `PixelScale` as one scope: `face` turns the subtree to the
+ * camera, `pixel` gives one model unit that many framebuffer pixels.
+ */
+function anchor(face: boolean, pixel: number | aval<number> | undefined, child: SgNode): SgNode {
+  if (!face && pixel === undefined) return child;
+  return { kind: "Anchor", face, pixel: pixel === undefined ? undefined : liftAval(pixel), child };
+}
+/** `Sg.billboard(child)`: the subtree faces the camera around its origin, at its world size. */
+function billboard(child: SgNode): SgNode { return anchor(true, undefined, child); }
+/** `Sg.pixelScale(n, child)`: one model unit of the subtree is `n` framebuffer pixels at its origin. */
+function pixelScale(pixels: number | aval<number>, child: SgNode): SgNode { return anchor(false, pixels, child); }
 
 function pickPriority(value: number | aval<number>): (child: SgNode) => SgNode {
   const v = liftAval(value);
@@ -569,6 +583,41 @@ export interface SgScopeProps {
    *  the candidate closest to the pointer. */
   PickPriority?: number | aval<number>;
   PickTag?: unknown;
+  /**
+   * The subtree turns to face the camera: it is anchored at the origin of
+   * the model trafo accumulated ABOVE this scope (this scope's own `Trafo`
+   * included) and its axes become the camera's — x to the right, y up, z
+   * towards the viewer. Its size stays in world units (the scale of the
+   * trafos above is kept, their rotation is not). Trafos INSIDE the scope
+   * apply unchanged, in the turned frame, so a marker built of several
+   * parts keeps its shape.
+   *
+   * Any subtree, any shader: the renderer derives the subtree's
+   * `ModelViewTrafo`, `ModelViewProjTrafo`, `ModelTrafo`, their inverses
+   * and `NormalMatrix` on the GPU from the camera it already has. Nothing
+   * runs in JS when the camera moves, the leaves stay on the heap path and
+   * batch with their effect's other leaves, and the anchor keeps full
+   * precision far from the origin.
+   *
+   * Picking by pixel follows (handlers hit the subtree where it is drawn,
+   * and an event's local frame is the turned one). Limits: an
+   * `Intersectable` inside is not ray-cast (a warning says so; ray queries
+   * do not see the subtree), `Sg.Instanced` inside throws, and children of
+   * a collection under or holding the scope are lowered one by one instead
+   * of as rows (more memory per leaf). A shader that reads `ModelTrafo`
+   * itself gets an f32 world matrix, as everywhere.
+   * Not adaptive: swap the subtree (`Sg.Adaptive`) to switch.
+   */
+  Billboard?: boolean;
+  /**
+   * One model unit of the subtree is this many framebuffer pixels where
+   * its origin stands (perspective or orthographic), whatever the distance
+   * and whatever the scale of the trafos above. Anchored like `Billboard`;
+   * WITHOUT `Billboard` the subtree keeps its orientation in the world (an
+   * axis cross of a fixed size on screen), WITH it the subtree also faces
+   * the camera (a marker, a label). The number may be an `aval`.
+   */
+  PixelScale?: number | aval<number>;
 
   // Camera scopes — also sniffable from outside the scene.
   View?: aval<Trafo3d>;
@@ -691,6 +740,7 @@ function applyScopeAttrs(node: SgNode, props: SgScopeProps): SgNode {
   if (props.Intersectable !== undefined) n = intersectable(props.Intersectable)(n);
   if (props.PixelSnapRadius !== undefined) n = pixelSnapRadius(props.PixelSnapRadius)(n);
   if (props.PickPriority !== undefined)    n = pickPriority(props.PickPriority)(n);
+  if (props.Billboard === true || props.PixelScale !== undefined) n = anchor(props.Billboard === true, props.PixelScale, n);
   if (props.PickTag !== undefined)         n = pickTag(props.PickTag)(n);
   if (props.Cursor !== undefined)      n = cursor(props.Cursor, n);
   if (props.BlendMode !== undefined)   n = blendMode(props.BlendMode, n);
@@ -821,7 +871,7 @@ function SgBox(props: SgBoxProps = {}): SgNode {
     return (applyScopeAttrs(leaf, {
       ...(scope as SgScopeProps),
       Trafo: [recentre, trafoAval],
-      Intersectable: inter,
+      Intersectable: autoIntersectable(inter),
     }));
   }
   const leaf = boxLeaf({
@@ -833,7 +883,7 @@ function SgBox(props: SgBoxProps = {}): SgNode {
   if (augmentedScope.Intersectable === undefined) {
     const s = size ?? new V3d(1, 1, 1);
     const b = Box3d.fromMinMax(new V3d(-s.x, -s.y, -s.z), new V3d(s.x, s.y, s.z));
-    augmentedScope = { ...augmentedScope, Intersectable: Intersectable.box(b) };
+    augmentedScope = { ...augmentedScope, Intersectable: autoIntersectable(Intersectable.box(b)) };
   }
   return (applyScopeAttrs(leaf, augmentedScope));
 }
@@ -891,28 +941,28 @@ function SgTetrahedron(props: PrimitiveColorProps & SgScopeProps = {}): SgNode {
   const { Color, ...scope } = props;
   const leaf = leafFromHandle(getTetrahedronGeometry(), Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: tetraIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(tetraIntersectable()) };
   return (applyScopeAttrs(leaf, scopeProps));
 }
 function SgWireTetrahedron(props: PrimitiveColorProps & SgScopeProps = {}): SgNode {
   const { Color, ...scope } = props;
   const leaf = leafFromHandle(getWireTetrahedronGeometry(), Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: tetraIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(tetraIntersectable()) };
   return (applyScopeAttrs(modeWrap(leaf, "line-list"), scopeProps));
 }
 function SgOctahedron(props: PrimitiveColorProps & SgScopeProps = {}): SgNode {
   const { Color, ...scope } = props;
   const leaf = leafFromHandle(getOctahedronGeometry(), Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: octaIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(octaIntersectable()) };
   return (applyScopeAttrs(leaf, scopeProps));
 }
 function SgWireOctahedron(props: PrimitiveColorProps & SgScopeProps = {}): SgNode {
   const { Color, ...scope } = props;
   const leaf = leafFromHandle(getWireOctahedronGeometry(), Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: octaIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(octaIntersectable()) };
   return (applyScopeAttrs(modeWrap(leaf, "line-list"), scopeProps));
 }
 
@@ -935,7 +985,7 @@ function SgWireBox(props: { size?: V3d; box?: Box3d | aval<Box3d> } & PrimitiveC
     const inter: aval<IIntersectable> = isAValRuntime(boxArg)
       ? (boxArg as aval<Box3d>).map(b => Intersectable.box(b))
       : AVal.constant(Intersectable.box(boxArg as Box3d));
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: inter };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(inter) };
   } else {
     const s = size ?? new V3d(1, 1, 1);
     // map [0,1]³ → [-s, s]
@@ -944,7 +994,7 @@ function SgWireBox(props: { size?: V3d; box?: Box3d | aval<Box3d> } & PrimitiveC
     );
     if (scopeProps.Intersectable === undefined) {
       const b = Box3d.fromMinMax(new V3d(-s.x, -s.y, -s.z), new V3d(s.x, s.y, s.z));
-      scopeProps = { ...scopeProps, Intersectable: Intersectable.box(b) };
+      scopeProps = { ...scopeProps, Intersectable: autoIntersectable(Intersectable.box(b)) };
     }
   }
   const leaf = leafFromHandle(handle, Color);
@@ -980,15 +1030,15 @@ function SgSphere(props: SphereSizeProps & PrimitiveColorProps & SgScopeProps = 
     const inter: aval<IIntersectable> = isAValRuntime(sphere)
       ? (sphere as aval<Sphere3d>).map(s => Intersectable.sphere(s))
       : AVal.constant(Intersectable.sphere(sphere as Sphere3d));
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: inter };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(inter) };
   } else if (radius !== undefined || center !== undefined) {
     const r: aval<number> = liftAval(radius ?? 1);
     const c: aval<V3d> = liftAval(center ?? new V3d(0, 0, 0));
     preTrafo = AVal.zip(r, c).map((rv, cv) => Trafo3d.scaling(rv).mul(Trafo3d.translation(cv)));
     const interAval = AVal.zip(r, c).map((rv, cv) => Intersectable.sphere(new Sphere3d(cv, rv)));
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: interAval };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(interAval) };
   } else {
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: Intersectable.sphere(new Sphere3d(new V3d(0, 0, 0), 1)) };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(Intersectable.sphere(new Sphere3d(new V3d(0, 0, 0), 1))) };
   }
 
   let n: SgNode = leaf;
@@ -1013,13 +1063,13 @@ function SgWireSphere(props: SphereSizeProps & PrimitiveColorProps & SgScopeProp
     const inter: aval<IIntersectable> = isAValRuntime(sphere)
       ? (sphere as aval<Sphere3d>).map(s => Intersectable.sphere(s))
       : AVal.constant(Intersectable.sphere(sphere as Sphere3d));
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: inter };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(inter) };
   } else if (radius !== undefined || center !== undefined) {
     const r: aval<number> = liftAval(radius ?? 1);
     const c: aval<V3d> = liftAval(center ?? new V3d(0, 0, 0));
     preTrafo = AVal.zip(r, c).map((rv, cv) => Trafo3d.scaling(rv).mul(Trafo3d.translation(cv)));
     const interAval = AVal.zip(r, c).map((rv, cv) => Intersectable.sphere(new Sphere3d(cv, rv)));
-    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: interAval };
+    if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(interAval) };
   }
   let n: SgNode = modeWrap(leaf, "line-list");
   if (preTrafo !== undefined) n = trafo(preTrafo, n);
@@ -1049,7 +1099,7 @@ function SgCylinder(props: TessProps & PrimitiveColorProps & SgScopeProps = {}):
   const handle = getCylinderGeometry(tessellation ?? 32);
   const leaf = leafFromHandle(handle, Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: unitCylinderIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(unitCylinderIntersectable()) };
   return (applyScopeAttrs(leaf, scopeProps));
 }
 function SgWireCylinder(props: TessProps & PrimitiveColorProps & SgScopeProps = {}): SgNode {
@@ -1057,7 +1107,7 @@ function SgWireCylinder(props: TessProps & PrimitiveColorProps & SgScopeProps = 
   const handle = getWireCylinderGeometry(tessellation ?? 32);
   const leaf = leafFromHandle(handle, Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: unitCylinderIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(unitCylinderIntersectable()) };
   return (applyScopeAttrs(modeWrap(leaf, "line-list"), scopeProps));
 }
 function SgCone(props: TessProps & PrimitiveColorProps & SgScopeProps = {}): SgNode {
@@ -1065,7 +1115,7 @@ function SgCone(props: TessProps & PrimitiveColorProps & SgScopeProps = {}): SgN
   const handle = getConeGeometry(tessellation ?? 32);
   const leaf = leafFromHandle(handle, Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: unitConeIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(unitConeIntersectable()) };
   return (applyScopeAttrs(leaf, scopeProps));
 }
 function SgWireCone(props: TessProps & PrimitiveColorProps & SgScopeProps = {}): SgNode {
@@ -1073,7 +1123,7 @@ function SgWireCone(props: TessProps & PrimitiveColorProps & SgScopeProps = {}):
   const handle = getWireConeGeometry(tessellation ?? 32);
   const leaf = leafFromHandle(handle, Color);
   let scopeProps = scope as SgScopeProps;
-  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: unitConeIntersectable() };
+  if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(unitConeIntersectable()) };
   return (applyScopeAttrs(modeWrap(leaf, "line-list"), scopeProps));
 }
 
@@ -1235,6 +1285,8 @@ export interface SgNamespace {
   intersectable: typeof intersectable;
   pixelSnapRadius: typeof pixelSnapRadius;
   pickPriority:    typeof pickPriority;
+  billboard:       typeof billboard;
+  pixelScale:      typeof pixelScale;
   pickTag:         typeof pickTag;
   on:          typeof on;
   onClick:        typeof onClick;
@@ -1342,6 +1394,8 @@ export const Sg: SgNamespace = (() => {
   fn.intersectable = intersectable;
   fn.pixelSnapRadius = pixelSnapRadius;
   fn.pickPriority    = pickPriority;
+  fn.billboard       = billboard;
+  fn.pixelScale      = pixelScale;
   fn.pickTag         = pickTag;
   fn.on          = on;
   fn.onClick        = onClick;

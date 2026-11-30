@@ -91,6 +91,14 @@ SgNode tree  ──►  TraversalState walk  ──►  alist<Command>  ──�
   capture/bubble plus focus/key routing.
 - FreeFly + Orbit controllers (`src/scene/controllers/`).
 - Symmetric SDF text AA (`src/scene/text-sdf.ts`).
+- `<Sg Billboard>` / `<Sg PixelScale={n}>`: any subtree faces the camera
+  and / or keeps a size in pixels, anchored at the origin of the trafos
+  above the scope (`TraversalState.pushAnchor`). The leaves' model-dependent
+  trafos are derived-uniform rules of wombat.rendering
+  (`anchoredTrafoRules`, handed over by `tryGetRule`): GPU-derived, df32 at
+  the anchor, heap path, nothing per camera move in JS. Pixel picking
+  follows; `Intersectable` inside is dropped (warned), `Sg.Instanced`
+  inside throws, rows under the scope lower classically.
 
 ## Design decisions (locked-in)
 

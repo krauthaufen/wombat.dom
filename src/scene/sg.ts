@@ -59,6 +59,7 @@ export type SgNode =
   | SgIntersectable
   | SgPixelSnapRadius
   | SgPickPriority
+  | SgAnchor
   | SgPickTag
   | SgOn
   | SgActive
@@ -257,6 +258,20 @@ export interface SgPixelSnapRadius {
 export interface SgPickTag {
   readonly kind: "PickTag";
   readonly value: unknown;
+  readonly child: SgNode;
+}
+
+/**
+ * `<Sg Billboard>` / `<Sg PixelScale={n}>`: the subtree is anchored at the
+ * origin of the model trafo above this scope and its orientation and / or
+ * size follow the camera (see `TraversalState.pushAnchor`).
+ */
+export interface SgAnchor {
+  readonly kind: "Anchor";
+  /** Turn to face the camera (the subtree's axes become the view's). */
+  readonly face: boolean;
+  /** Framebuffer pixels per model unit at the origin; `undefined`: world size. */
+  readonly pixel: aval<number> | undefined;
   readonly child: SgNode;
 }
 
@@ -644,3 +659,18 @@ export interface SgInstanced {
   readonly attributes: HashMap<string, BufferView>;
   readonly child: SgNode;
 }
+
+// The intersectables the primitives attach by themselves (a box for
+// `Sg.Box`, …), as opposed to one the scene's author set: where a
+// ray-cast intersectable cannot be honoured (a Billboard / PixelScale
+// scope), dropping one of these needs no warning.
+const _autoIntersectables = new WeakSet<object>();
+export function autoIntersectable<T extends object>(value: T): T {
+  _autoIntersectables.add(value as object);
+  return value;
+}
+/** Whether a primitive attached this intersectable by itself. */
+export function isAutoIntersectable(value: unknown): boolean {
+  return typeof value === "object" && value !== null && _autoIntersectables.has(value);
+}
+
