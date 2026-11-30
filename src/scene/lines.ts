@@ -57,6 +57,10 @@ export interface SgLinesProps {
   width?: number | aval<number>;
   /** Colour, vec4 (rgba). Default: opaque white. */
   Color?: V4f | aval<V4f>;
+  /** One colour per SEGMENT (half as many entries as `lines`). When given
+   *  it wins over `Color`; a segment past the end of the list is opaque
+   *  white. The node stays one draw. */
+  colors?: ReadonlyArray<V4f> | aval<ReadonlyArray<V4f>>;
   /** Sides of the cylinder. Default 8. */
   tessellation?: number;
 }
@@ -66,6 +70,9 @@ export interface SgPointsProps {
   /** Diameter in framebuffer pixels. Default 8. */
   size?: number | aval<number>;
   Color?: V4f | aval<V4f>;
+  /** One colour per point. When given it wins over `Color`; a point past
+   *  the end of the list is opaque white. The node stays one draw. */
+  colors?: ReadonlyArray<V4f> | aval<ReadonlyArray<V4f>>;
   /** Segments around the sphere. Default 12. */
   tessellation?: number;
 }
@@ -147,8 +154,21 @@ const colorFragment = fragment((_input: {}) => {
   return { Colors: uniform.ScreenColor };
 });
 
+// Per-instance colours (`colors`): one more instance attribute, handed to
+// the fragment stage by a vertex stage of its own in front of the shape's
+// (its position is the shape's, which comes after it).
+const instanceColorVertex = vertex((input: { a_color: V4f }) => {
+  return { gl_Position: new V4f(0.0, 0.0, 0.0, 1.0), v_color: input.a_color };
+});
+
+const instanceColorFragment = fragment((input: { v_color: V4f }) => {
+  return { Colors: input.v_color };
+});
+
 let lineEffect: Effect | undefined;
 let pointEffect: Effect | undefined;
+let coloredLineEffect: Effect | undefined;
+let coloredPointEffect: Effect | undefined;
 
 /** The unit cylinder along z: (x, y) on the unit circle, z = 0 or 1, closed by a cap at each end. */
 export function cylinderGeometry(sides: number): { positions: Float32Array; indices: Uint32Array } {
@@ -206,6 +226,17 @@ function relative(points: ReadonlyArray<V3d>): { origin: V3d; data: Float32Array
   return { origin, data };
 }
 
+/** One rgba f32 quadruple per instance; instances the list does not reach are opaque white. */
+export function instanceColors(colors: ReadonlyArray<V4f>, count: number): Float32Array {
+  const data = new Float32Array(count * 4).fill(1);
+  const n = Math.min(count, colors.length);
+  for (let i = 0; i < n; i++) {
+    const c = colors[i]!;
+    data[i * 4] = c.x; data[i * 4 + 1] = c.y; data[i * 4 + 2] = c.z; data[i * 4 + 3] = c.w;
+  }
+  return data;
+}
+
 function build(
   geometry: { positions: Float32Array; indices: Uint32Array },
   shape: string,
@@ -216,6 +247,7 @@ function build(
   size: aval<number>,
   color: aval<V4f>,
   scope: SgScopeProps,
+  colors?: aval<ReadonlyArray<V4f>>,
 ): SgNode {
   const placed = points.map(relative);
   const vertexAttrs = HashMap.empty<string, BufferView>()
@@ -228,6 +260,12 @@ function build(
   names.forEach((name, i) => {
     instanceAttrs = instanceAttrs.add(name, { buffer, elementType: ElementType.V3f, offset: i * 12, stride } as BufferView);
   });
+  if (colors !== undefined) {
+    // As many colours as the draw has instances, whatever the list's length.
+    const colorBuffer = AVal.zip(placed, colors).map((p, c) =>
+      IBuffer.fromHost(instanceColors(c, Math.floor(p.data.length / (perInstance * 3)))));
+    instanceAttrs = instanceAttrs.add("a_color", { buffer: colorBuffer, elementType: ElementType.V4f });
+  }
   const drawCall = placed.map<DrawCall>((p) => ({
     kind: "indexed",
     indexCount: geometry.indices.length,
@@ -242,7 +280,7 @@ function build(
   });
   const tree = Sg({
     Shader: shader,
-    Uniform: { ScreenSizePx: size, ScreenColor: color },
+    Uniform: colors !== undefined ? { ScreenSizePx: size } : { ScreenSizePx: size, ScreenColor: color },
     CullMode: "none",
     Trafo: placed.map((p) => Trafo3d.translation(p.origin)),
     children: [leaf],
@@ -255,16 +293,22 @@ const isColor = (v: unknown) => v instanceof V4f;
 
 /** Lines of a width in pixels: cylinders with a constant screen width. */
 export function SgLines(props: SgLinesProps & SgScopeProps): SgNode {
-  const { lines, width = 2, Color = new V4f(1, 1, 1, 1), tessellation = 8, ...scope } = props;
-  lineEffect ??= effect(lineVertex, colorFragment);
+  const { lines, width = 2, Color = new V4f(1, 1, 1, 1), colors, tessellation = 8, ...scope } = props;
+  const shader = colors !== undefined
+    ? (coloredLineEffect ??= effect(instanceColorVertex, lineVertex, instanceColorFragment))
+    : (lineEffect ??= effect(lineVertex, colorFragment));
   return build(cylinderGeometry(tessellation), "a_circle", asAVal(lines, Array.isArray), 2, ["a_lineA", "a_lineB"],
-               lineEffect, asAVal(width, isNumber), asAVal(Color, isColor), scope as SgScopeProps);
+               shader, asAVal(width, isNumber), asAVal(Color, isColor), scope as SgScopeProps,
+               colors !== undefined ? asAVal(colors, Array.isArray) : undefined);
 }
 
 /** Points of a size in pixels: spheres with a constant screen size. */
 export function SgPoints(props: SgPointsProps & SgScopeProps): SgNode {
-  const { points, size = 8, Color = new V4f(1, 1, 1, 1), tessellation = 12, ...scope } = props;
-  pointEffect ??= effect(pointVertex, colorFragment);
+  const { points, size = 8, Color = new V4f(1, 1, 1, 1), colors, tessellation = 12, ...scope } = props;
+  const shader = colors !== undefined
+    ? (coloredPointEffect ??= effect(instanceColorVertex, pointVertex, instanceColorFragment))
+    : (pointEffect ??= effect(pointVertex, colorFragment));
   return build(sphereGeometry(tessellation), "a_sphere", asAVal(points, Array.isArray), 1, ["a_center"],
-               pointEffect, asAVal(size, isNumber), asAVal(Color, isColor), scope as SgScopeProps);
+               shader, asAVal(size, isNumber), asAVal(Color, isColor), scope as SgScopeProps,
+               colors !== undefined ? asAVal(colors, Array.isArray) : undefined);
 }

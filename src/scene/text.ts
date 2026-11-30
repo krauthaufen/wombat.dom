@@ -45,8 +45,10 @@ import {
 } from "@aardworx/wombat.rendering/core";
 import type { Effect } from "@aardworx/wombat.shader";
 import { effect, vertex, fragment } from "@aardworx/wombat.shader";
+// (`effect` is shadowed by a local inside `textNode`.)
+const effectOf = effect;
 import { uniform } from "@aardworx/wombat.shader/uniforms";
-import { clamp, dFdx, dFdy, discard, max, sqrt, step } from "@aardworx/wombat.shader/types";
+import { abs, clamp, dFdx, dFdy, discard, max, sqrt, step } from "@aardworx/wombat.shader/types";
 
 // Custom uniforms used by the path-text effects. The viewport's size in
 // pixels (the AA ramp's width) is the standard `ViewportSize`: derived
@@ -61,6 +63,9 @@ declare module "@aardworx/wombat.shader/uniforms" {
     readonly AaWidthPx: number;
     /** `Sg.Text`'s background plate. */
     readonly PlateColor: V4f;
+    /** `Sg.Text` facing the camera: one em in framebuffer pixels, or
+     *  0 for a size in world units (`billboard` without `pixelSize`). */
+    readonly TextPixelSize: number;
   }
 }
 
@@ -69,6 +74,8 @@ import { Sg, depthByProjection } from "./constructors.js";
 import type { SgNode } from "./sg.js";
 import type { SgScopeProps, SgNamespace } from "./constructors.js";
 import { buildSdfTextScene } from "./text-sdf.js";
+import type { f32 } from "@aardworx/wombat.shader/types";
+void (null as unknown as f32);
 
 // Module augmentation so callers can write `<Sg.Text .../>` and the
 // TypeScript types know about it. The runtime attachment lives in
@@ -145,6 +152,88 @@ const vsRibbon = vertex((input: {
     const outY  = input.a_klmKind.y;
     const isOut = input.a_klmKind.z;
     const outClip = uniform.ProjTrafo.mul(uniform.ModelViewTrafo.mul(new V4f(outX, outY, 0.0, 0.0)));
+    const outNdc = new V2f(outClip.x, outClip.y).div(max(clip.w, 1e-8));
+    const outPx  = new V2f(outNdc.x * uniform.ViewportSize.x, outNdc.y * uniform.ViewportSize.y);
+    const len    = max(outPx.length(), 1e-8);
+    const stepPx = new V2f(outPx.x / len, outPx.y / len);
+    const signedHalf = isOut - 0.5;
+    const stepNdc = new V2f(
+      stepPx.x / uniform.ViewportSize.x * 2.0 * uniform.AaWidthPx,
+      stepPx.y / uniform.ViewportSize.y * 2.0 * uniform.AaWidthPx,
+    );
+    clip = new V4f(
+      clip.x + stepNdc.x * clip.w * signedHalf,
+      clip.y + stepNdc.y * clip.w * signedHalf,
+      clip.z, clip.w,
+    );
+  }
+  return { gl_Position: clip, v_klmKind: input.a_klmKind };
+});
+
+
+// What one text unit (one em) is in view space, along the screen's x and
+// y, for text that faces the camera. `TextPixelSize > 0`: that many
+// framebuffer pixels at the node's origin (project the origin and the
+// point one view unit above it, as `Sg.Lines` does). Otherwise world
+// units: the lengths of the model-view trafo's x and y axes.
+// `c0` / `c1`: the origin and the point one view unit above it, projected.
+// A pure function of its arguments (a helper that reads uniforms itself
+// breaks the heap path's vertex stage), and one copy per module (the shader
+// plugin lifts helper functions per module).
+function textFacingScale(ax: V4f, ay: V4f, c0: V4f, c1: V4f, viewportY: f32, pixelSize: f32): V2f {
+  const perUnit = abs(c1.y / max(c1.w, 1.0e-5) - c0.y / max(c0.w, 1.0e-5)) * viewportY * 0.5;
+  const px: f32 = pixelSize / max(perUnit, 1.0e-20);
+  const usePx = pixelSize > 0.0;
+  const sx: f32 = usePx ? px : sqrt(ax.x * ax.x + ax.y * ax.y + ax.z * ax.z);
+  const sy: f32 = usePx ? px : sqrt(ay.x * ay.x + ay.y * ay.y + ay.z * ay.z);
+  return new V2f(sx, sy);
+}
+
+// ── Facing the camera (`billboard` / `pixelSize`) ────────────────────
+// The text plane is the plane through the node's origin parallel to the
+// view plane: a text-frame point (x, y) stands at
+//   viewOrigin + (x * s.x, y * s.y, 0),   s = textFacingScale()
+// in view space, with the origin from `ModelViewTrafo`. All of it is
+// computed per vertex from the auto uniforms, so nothing is recomputed in
+// JS when the camera moves. The text is never seen from behind, so there
+// is no flip; alignment is in the instance offsets, not in the model trafo
+// (which only gives the anchor).
+const vsBareFacing = vertex((input: {
+  a_localPos:   V2f;
+  a_klmKind:    V4f;
+  a_instOffset: V2f;
+}) => {
+  const o = uniform.ModelViewTrafo.mul(new V4f(0.0, 0.0, 0.0, 1.0));
+  const s = textFacingScale(
+    uniform.ModelViewTrafo.mul(new V4f(1.0, 0.0, 0.0, 0.0)),
+    uniform.ModelViewTrafo.mul(new V4f(0.0, 1.0, 0.0, 0.0)),
+    uniform.ProjTrafo.mul(o),
+    uniform.ProjTrafo.mul(new V4f(o.x, o.y + 1.0, o.z, 1.0)),
+    uniform.ViewportSize.y, uniform.TextPixelSize);
+  const tx = (input.a_instOffset.x + input.a_localPos.x) * s.x;
+  const ty = (input.a_instOffset.y + input.a_localPos.y) * s.y;
+  const clip = uniform.ProjTrafo.mul(new V4f(o.x + tx, o.y + ty, o.z, 1.0));
+  return { gl_Position: clip, v_klmKind: input.a_klmKind };
+});
+
+const vsRibbonFacing = vertex((input: {
+  a_localPos:   V2f;
+  a_klmKind:    V4f;
+  a_instOffset: V2f;
+}) => {
+  const o = uniform.ModelViewTrafo.mul(new V4f(0.0, 0.0, 0.0, 1.0));
+  const s = textFacingScale(
+    uniform.ModelViewTrafo.mul(new V4f(1.0, 0.0, 0.0, 0.0)),
+    uniform.ModelViewTrafo.mul(new V4f(0.0, 1.0, 0.0, 0.0)),
+    uniform.ProjTrafo.mul(o),
+    uniform.ProjTrafo.mul(new V4f(o.x, o.y + 1.0, o.z, 1.0)),
+    uniform.ViewportSize.y, uniform.TextPixelSize);
+  const tx = (input.a_instOffset.x + input.a_localPos.x) * s.x;
+  const ty = (input.a_instOffset.y + input.a_localPos.y) * s.y;
+  let clip = uniform.ProjTrafo.mul(new V4f(o.x + tx, o.y + ty, o.z, 1.0));
+  if (input.a_klmKind.w > 2.5) {
+    const isOut = input.a_klmKind.z;
+    const outClip = uniform.ProjTrafo.mul(new V4f(input.a_klmKind.x * s.x, input.a_klmKind.y * s.y, 0.0, 0.0));
     const outNdc = new V2f(outClip.x, outClip.y).div(max(clip.w, 1e-8));
     const outPx  = new V2f(outNdc.x * uniform.ViewportSize.x, outNdc.y * uniform.ViewportSize.y);
     const len    = max(outPx.length(), 1e-8);
@@ -258,8 +347,8 @@ function buildPathTextEffectAaAlphaBlending(): Effect {
  *   kind = 2 (arc)             → blue
  *   kind = 3 (line ribbon)     → yellow
  */
-function buildPathTextEffectWireframe(): Effect {
-  if (pathTextEffectWireframe) return pathTextEffectWireframe;
+function buildPathTextEffectWireframe(facing = false): Effect {
+  if (!facing && pathTextEffectWireframe) return pathTextEffectWireframe;
   const fs = fragment((input: { v_klmKind: V4f }) => {
     const k    = input.v_klmKind.w;
     const m0   = step(-0.5, k) - step(0.5, k);
@@ -271,6 +360,7 @@ function buildPathTextEffectWireframe(): Effect {
     const b = 0.30 * m0 + 0.30 * m1 + 0.95 * m2 + 0.20 * m3;
     return { Colors: new V4f(r, g, b, 1.0) };
   });
+  if (facing) return effect(vsRibbonFacing, fs);
   pathTextEffectWireframe = effect(vsRibbon, fs);
   return pathTextEffectWireframe;
 }
@@ -341,6 +431,17 @@ export interface SgTextProps {
   background?: V4f | aval<V4f>;
   /** The plate's margin around the text in em, `[x, y]`. Default `[0.3, 0.1]`. */
   padding?: readonly [number, number];
+  /** The text plane turns to face the camera around the node's origin
+   *  (it stays parallel to the view plane, upright on screen); its size
+   *  stays in world units, the model trafo's scale included. Computed in
+   *  the vertex stage, so a moving camera costs nothing in JS. The model
+   *  trafo gives the anchor: its rotation is ignored. An `aval` swaps the
+   *  subtree when it changes. Default: `false`. */
+  billboard?: boolean | aval<boolean>;
+  /** One em is this many framebuffer pixels, wherever the node's origin
+   *  stands (perspective or orthographic); implies facing the camera.
+   *  The model trafo's scale is ignored. */
+  pixelSize?: number | aval<number>;
 }
 
 const plateVs = vertex((input: { a_platePos: V2f }) => {
@@ -350,21 +451,50 @@ const plateVs = vertex((input: { a_platePos: V2f }) => {
 const plateFs = fragment((_input: {}) => {
   return { Colors: uniform.PlateColor };
 });
+const plateVsFacing = vertex((input: { a_platePos: V2f }) => {
+  const o = uniform.ModelViewTrafo.mul(new V4f(0.0, 0.0, 0.0, 1.0));
+  const s = textFacingScale(
+    uniform.ModelViewTrafo.mul(new V4f(1.0, 0.0, 0.0, 0.0)),
+    uniform.ModelViewTrafo.mul(new V4f(0.0, 1.0, 0.0, 0.0)),
+    uniform.ProjTrafo.mul(o),
+    uniform.ProjTrafo.mul(new V4f(o.x, o.y + 1.0, o.z, 1.0)),
+    uniform.ViewportSize.y, uniform.TextPixelSize);
+  const clip = uniform.ProjTrafo.mul(new V4f(o.x + input.a_platePos.x * s.x, o.y + input.a_platePos.y * s.y, o.z, 1.0));
+  return { gl_Position: clip };
+});
 let plateEffect: Effect | undefined;
+let plateEffectFacing: Effect | undefined;
+let pathTextEffectAaNoneFacing: Effect | undefined;
+let pathTextEffectWireframeFacing: Effect | undefined;
+
+const isBool = (v: unknown): v is boolean => typeof v === "boolean";
+/** `pixelSize` as the `TextPixelSize` uniform: 0 is "world units". */
+const pixelSizeAVal = (pixelSize: number | aval<number> | undefined): aval<number> =>
+  pixelSize === undefined ? AVal.constant(0) : typeof pixelSize === "number" ? AVal.constant(pixelSize) : pixelSize;
 
 /** Build a self-contained `<Sg.Text/>` JSX element. */
 export function SgText(
   props: SgTextProps & SgScopeProps,
 ): SgNode {
+  if (props.billboard !== undefined && !isBool(props.billboard)) {
+    // The effect differs: an adaptive `billboard` swaps the subtree.
+    const { billboard, ...fixed } = props;
+    return Sg.adaptive(billboard.map((b) => SgText({ ...fixed, billboard: b })));
+  }
   const { background, padding, ...rest } = props;
   if (background === undefined) return textNode(rest as SgTextProps & SgScopeProps);
   // The plate and the glyphs share the depth state (the text sets its own
   // inside its tree) and stand in one ordered group under the caller's
   // scope: the plate first.
-  const { font, text, align = "left", aa, kerning = true, Color, aaWidthPx, wireframe, debugSdf, ...scope } = rest;
+  const { font, text, align = "left", aa, kerning = true, Color, aaWidthPx, wireframe, debugSdf, billboard, pixelSize, ...scope } = rest;
+  const facing = billboard === true || pixelSize !== undefined;
   const { DepthTest, DepthMask, ...outer } = scope as SgScopeProps;
+  // Facing the camera, the plate and the glyphs are at exactly one depth:
+  // the glyphs, drawn second, need a test that lets equal pass (the SDF
+  // path has it already; the plain path would lose every fragment).
+  const glyphTest = DepthTest ?? (facing && aa !== "alpha-blending" ? depthByProjection("less-equal") : undefined);
   const depth = {
-    ...(DepthTest !== undefined ? { DepthTest } : {}),
+    ...(glyphTest !== undefined ? { DepthTest: glyphTest } : {}),
     ...(DepthMask !== undefined ? { DepthMask } : {}),
   };
   const glyphs = textNode({
@@ -372,6 +502,7 @@ export function SgText(
     ...(aa !== undefined ? { aa } : {}), ...(Color !== undefined ? { Color } : {}),
     ...(aaWidthPx !== undefined ? { aaWidthPx } : {}), ...(wireframe !== undefined ? { wireframe } : {}),
     ...(debugSdf !== undefined ? { debugSdf } : {}),
+    ...(billboard !== undefined ? { billboard } : {}), ...(pixelSize !== undefined ? { pixelSize } : {}),
     ...depth,
   } as SgTextProps & SgScopeProps);
   const em = 1 / (font.unitsPerEm || 1);
@@ -388,10 +519,10 @@ export function SgText(
       .add("a_platePos", { buffer: AVal.constant(IBuffer.fromHost(positions)), elementType: ElementType.V2f }),
     drawCall: AVal.constant<DrawCall>({ kind: "non-indexed", vertexCount: 6, instanceCount: 1, firstVertex: 0, firstInstance: 0 }),
   });
-  plateEffect ??= effect(plateVs, plateFs);
+  const plateColor = background instanceof V4f ? AVal.constant(background) : background;
   const plate = Sg({
-    Shader: plateEffect,
-    Uniform: { PlateColor: background instanceof V4f ? AVal.constant(background) : background },
+    Shader: facing ? (plateEffectFacing ??= effect(plateVsFacing, plateFs)) : (plateEffect ??= effect(plateVs, plateFs)),
+    Uniform: facing ? { PlateColor: plateColor, TextPixelSize: pixelSizeAVal(pixelSize) } : { PlateColor: plateColor },
     CullMode: "none",
     BlendMode: alphaOverBlendState(),
     DepthTest: DepthTest ?? depthByProjection("less-equal"),
@@ -406,9 +537,11 @@ function textNode(
 ): SgNode {
   const {
     font, text, align = "left", aa = "none", kerning = true, Color,
-    aaWidthPx, wireframe = false, debugSdf = false,
+    aaWidthPx, wireframe = false, debugSdf = false, billboard, pixelSize,
     ...scope
   } = props;
+  const facing = billboard === true || pixelSize !== undefined;
+  const facingSize = facing ? pixelSizeAVal(pixelSize) : undefined;
 
   const cache = cacheFor(font);
   // Triangle-SDF alpha-blending path: per-pixel barycentric inside-
@@ -427,6 +560,7 @@ function textNode(
       font, text, align, kerning,
       cache, color: colorAvalSdf, aaWidth: aaWidthAvalSdf,
       debug: typeof debugSdf === "boolean" ? AVal.constant(debugSdf ? 1 : 0) : debugSdf.map((b) => (b ? 1 : 0)),
+      ...(facingSize !== undefined ? { facingSize } : {}),
       scope: scope as SgScopeProps,
     });
   }
@@ -440,11 +574,20 @@ function textNode(
   // for every occurrence in the run. Geometry stays centred around
   // x = 0; alignment is a ModelTrafo translation applied below.
   const totalAdvance = layout.advance * emScale;
+  // Alignment: shift the centred-around-0 geometry by half-advance
+  // so the local origin (x = 0) lands at the requested anchor.
+  const alignDx
+    = align === "left"  ? +totalAdvance * 0.5
+    : align === "right" ? -totalAdvance * 0.5
+    : 0;
+  // Facing the camera, the shift is in the offsets: as a model trafo it
+  // would move the anchor along the node's own x axis, not the screen's.
+  const offsetDx = facing ? alignDx : 0;
   const groups = new Map<number, { record: ReturnType<GlyphCache["get"]>; offsets: number[] }>();
   for (const g of layout.glyphs) {
     const record = cache.get(g.codepoint);
     if (record.empty) continue; // whitespace contributes nothing visible
-    const centerX = g.x * emScale + record.advance * 0.5 - totalAdvance * 0.5;
+    const centerX = g.x * emScale + record.advance * 0.5 - totalAdvance * 0.5 + offsetDx;
     let entry = groups.get(g.codepoint);
     if (!entry) { entry = { record, offsets: [] }; groups.set(g.codepoint, entry); }
     entry.offsets.push(centerX);
@@ -526,18 +669,16 @@ function textNode(
     );
   }
 
-  // Alignment: shift the centred-around-0 geometry by half-advance
-  // so the local origin (x = 0) lands at the requested anchor.
-  const alignDx
-    = align === "left"  ? +totalAdvance * 0.5
-    : align === "right" ? -totalAdvance * 0.5
-    : 0;
-  const alignTrafo = alignDx === 0
+  const alignTrafo = alignDx === 0 || facing
     ? undefined
     : Trafo3d.translation(new V3d(alignDx, 0, 0));
 
+  // (`aa === "alpha-blending"` without wireframe took the SDF path above.)
   const effect
-    = wireframe                 ? buildPathTextEffectWireframe()
+    = facing
+      ? (wireframe ? (pathTextEffectWireframeFacing ??= buildPathTextEffectWireframe(true))
+                   : (pathTextEffectAaNoneFacing ??= effectOf(vsBareFacing, pathFsAaNone)))
+    : wireframe                 ? buildPathTextEffectWireframe()
     : aa === "alpha-blending"   ? buildPathTextEffectAaAlphaBlending()
     : /* sample-shading uses the same shader as none; the AA work
          happens via per-sample frequency at pipeline-state level. */
@@ -558,6 +699,7 @@ function textNode(
     Uniform: {
       PathColor:     colorAval,
       AaWidthPx: aaWidthAval,
+      ...(facingSize !== undefined ? { TextPixelSize: facingSize } : {}),
     },
     CullMode: "none",
     // alpha-blending: depth-test=less-equal so curve triangles drawn

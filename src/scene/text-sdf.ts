@@ -56,7 +56,7 @@ import {
 import type { Effect } from "@aardworx/wombat.shader";
 import { effect, vertex, fragment } from "@aardworx/wombat.shader";
 import { uniform } from "@aardworx/wombat.shader/uniforms";
-import { clamp, discard, fract, max, min, sqrt } from "@aardworx/wombat.shader/types";
+import { abs, clamp, discard, fract, max, min, sqrt } from "@aardworx/wombat.shader/types";
 import type { f32, u32, Storage } from "@aardworx/wombat.shader/types";
 
 import type { VNode } from "../vnode.js";
@@ -338,6 +338,201 @@ function buildSdfTextEffect(): Effect {
   return sdfTextEffectMemo;
 }
 
+
+// What one text unit (one em) is in view space, along the screen's x and
+// y, for text that faces the camera. `TextPixelSize > 0`: that many
+// framebuffer pixels at the node's origin (project the origin and the
+// point one view unit above it, as `Sg.Lines` does). Otherwise world
+// units: the lengths of the model-view trafo's x and y axes.
+// `c0` / `c1`: the origin and the point one view unit above it, projected.
+// A pure function of its arguments (a helper that reads uniforms itself
+// breaks the heap path's vertex stage), and one copy per module (the shader
+// plugin lifts helper functions per module).
+function textFacingScale(ax: V4f, ay: V4f, c0: V4f, c1: V4f, viewportY: f32, pixelSize: f32): V2f {
+  const perUnit = abs(c1.y / max(c1.w, 1.0e-5) - c0.y / max(c0.w, 1.0e-5)) * viewportY * 0.5;
+  const px: f32 = pixelSize / max(perUnit, 1.0e-20);
+  const usePx = pixelSize > 0.0;
+  const sx: f32 = usePx ? px : sqrt(ax.x * ax.x + ax.y * ax.y + ax.z * ax.z);
+  const sy: f32 = usePx ? px : sqrt(ay.x * ay.x + ay.y * ay.y + ay.z * ay.z);
+  return new V2f(sx, sy);
+}
+
+// ── Facing the camera (`billboard` / `pixelSize`, see text.ts) ───────
+// The text plane is parallel to the view plane, so text frame → pixels
+// is one AFFINE map for the whole node: px = origin + (x, y) * pxPerEm.
+// The vertex stage computes it once (`v_px` = origin.xy, pxPerEm.xy) and
+// the fragment's distances are plain (not rational) quadratics in pixels.
+
+// Squared pixel distance to candidate `candF` (see `processCand`), under
+// the affine map (ox, oy) + (x, y) * (kx, ky).
+function processCandFacing(
+  candF: f32,
+  fragPxX: f32, fragPxY: f32,
+  vInstX: f32, vInstY: f32,
+  ox: f32, oy: f32, kx: f32, ky: f32,
+): f32 {
+  if (candF < 0.0) return 1.0e20;
+  const idx = (candF + 0.5) as u32;
+  const ZERO_U: u32 = 0 as u32;
+  const ONE_U:  u32 = 1 as u32;
+  const TWO_U:  u32 = 2 as u32;
+  const FOUR_U: u32 = 4 as u32;
+  const SEEDS_U: u32 = 5 as u32;
+  const ITER_U:  u32 = 8 as u32;
+  const base = idx * FOUR_U;
+  const a: V4f = tris[base] as V4f;
+  const b: V4f = tris[base + ONE_U] as V4f;
+  const c: V4f = tris[base + TWO_U] as V4f;
+  const e0px = ox + (vInstX + a.x) * kx;
+  const e0py = oy + (vInstY + a.y) * ky;
+  const e2px = ox + (vInstX + c.x) * kx;
+  const e2py = oy + (vInstY + c.y) * ky;
+  let bestPx2: f32 = 1.0e20;
+  const isLine = (a.x == b.x) && (a.y == b.y);
+  if (isLine) {
+    const sxL = e2px - e0px;
+    const syL = e2py - e0py;
+    const ll = sxL * sxL + syL * syL;
+    const dx0 = fragPxX - e0px;
+    const dy0 = fragPxY - e0py;
+    const tL = clamp((dx0 * sxL + dy0 * syL) / max(ll, 1.0e-9), 0.0, 1.0);
+    const cx = e0px + tL * sxL - fragPxX;
+    const cy = e0py + tL * syL - fragPxY;
+    bestPx2 = cx * cx + cy * cy;
+  } else {
+    const e1px = ox + (vInstX + b.x) * kx;
+    const e1py = oy + (vInstY + b.y) * ky;
+    for (let s: u32 = ZERO_U; s < SEEDS_U; s = s + ONE_U) {
+      const sNum: number = s as number;
+      const sf: f32 = sNum as f32;
+      let t: f32 = sf * 0.25;
+      for (let n: u32 = ZERO_U; n < ITER_U; n = n + ONE_U) {
+        const oneT = 1.0 - t;
+        const Px = oneT * oneT * e0px + 2.0 * oneT * t * e1px + t * t * e2px;
+        const Py = oneT * oneT * e0py + 2.0 * oneT * t * e1py + t * t * e2py;
+        const dPx = -2.0 * oneT * e0px + (2.0 - 4.0 * t) * e1px + 2.0 * t * e2px;
+        const dPy = -2.0 * oneT * e0py + (2.0 - 4.0 * t) * e1py + 2.0 * t * e2py;
+        const Fv = (Px - fragPxX) * dPx + (Py - fragPxY) * dPy;
+        const Fp = dPx * dPx + dPy * dPy;
+        t = clamp(t - Fv / max(Fp, 1.0e-9), 0.0, 1.0);
+      }
+      const oneTf = 1.0 - t;
+      const rdxf = oneTf * oneTf * e0px + 2.0 * oneTf * t * e1px + t * t * e2px - fragPxX;
+      const rdyf = oneTf * oneTf * e0py + 2.0 * oneTf * t * e1py + t * t * e2py - fragPxY;
+      bestPx2 = min(bestPx2, rdxf * rdxf + rdyf * rdyf);
+    }
+    const e0dx = e0px - fragPxX;
+    const e0dy = e0py - fragPxY;
+    const e2dx = e2px - fragPxX;
+    const e2dy = e2py - fragPxY;
+    bestPx2 = min(bestPx2, e0dx * e0dx + e0dy * e0dy);
+    bestPx2 = min(bestPx2, e2dx * e2dx + e2dy * e2dy);
+  }
+  return bestPx2;
+}
+
+let sdfTextFacingEffectMemo: Effect | undefined;
+function buildSdfTextFacingEffect(): Effect {
+  if (sdfTextFacingEffectMemo) return sdfTextFacingEffectMemo;
+
+  const vsMain = vertex((input: {
+    a_pos:        V2f;
+    a_klmKind:    V4f;
+    a_lensCands:  V3f;
+    a_instOffset: V2f;
+  }) => {
+    const o = uniform.ModelViewTrafo.mul(new V4f(0.0, 0.0, 0.0, 1.0));
+    const s = textFacingScale(
+    uniform.ModelViewTrafo.mul(new V4f(1.0, 0.0, 0.0, 0.0)),
+    uniform.ModelViewTrafo.mul(new V4f(0.0, 1.0, 0.0, 0.0)),
+    uniform.ProjTrafo.mul(o),
+    uniform.ProjTrafo.mul(new V4f(o.x, o.y + 1.0, o.z, 1.0)),
+    uniform.ViewportSize.y, uniform.TextPixelSize);
+    const wx = input.a_instOffset.x + input.a_pos.x;
+    const wy = input.a_instOffset.y + input.a_pos.y;
+    const clip = uniform.ProjTrafo.mul(new V4f(o.x + wx * s.x, o.y + wy * s.y, o.z, 1.0));
+    // The affine map text frame → pixels: the origin and the two unit
+    // steps, projected (they share one w: the plane is at one view depth).
+    const c0 = uniform.ProjTrafo.mul(o);
+    const cx = uniform.ProjTrafo.mul(new V4f(o.x + s.x, o.y, o.z, 1.0));
+    const cy = uniform.ProjTrafo.mul(new V4f(o.x, o.y + s.y, o.z, 1.0));
+    const w0 = max(c0.w, 1.0e-9);
+    const opx = (c0.x / w0 + 1.0) * 0.5 * uniform.ViewportSize.x;
+    const opy = (c0.y / w0 + 1.0) * 0.5 * uniform.ViewportSize.y;
+    const kx = (cx.x / max(cx.w, 1.0e-9) - c0.x / w0) * 0.5 * uniform.ViewportSize.x;
+    const ky = (cy.y / max(cy.w, 1.0e-9) - c0.y / w0) * 0.5 * uniform.ViewportSize.y;
+    return {
+      gl_Position: clip,
+      v_kind:      input.a_klmKind.w,
+      v_klm:       new V3f(input.a_klmKind.x, input.a_klmKind.y, input.a_klmKind.z),
+      v_lensCands: input.a_lensCands,
+      v_inst:      input.a_instOffset,
+      v_px:        new V4f(opx, opy, kx, ky),
+      v_pos:       input.a_pos,
+    };
+  });
+
+  // As `buildSdfTextEffect`'s fragment (same dispatch by kind, same
+  // symmetric ramp), without the debug colouring.
+  const fsMain = fragment((input: {
+    v_kind:      f32;
+    v_klm:       V3f;
+    v_lensCands: V3f;
+    v_inst:      V2f;
+    v_px:        V4f;
+    v_pos:       V2f;
+  }) => {
+    let alpha: f32 = 1.0;
+    let lensOutside: f32 = 0.0;
+    if (input.v_kind > 0.5 && input.v_kind < 2.5) {
+      const k = input.v_klm.x;
+      const l = input.v_klm.y;
+      const m = input.v_klm.z;
+      const isArc = input.v_kind > 1.5;
+      const f = isArc ? (k * k + l * l - 1.0) * m : (k * k - l) * m;
+      if (f > 0.0) lensOutside = 1.0;
+    }
+    const isLens = input.v_kind > 0.5 && input.v_kind < 2.5;
+    const isBand = input.v_kind > 3.5 && input.v_kind < 4.5;
+    const isFill = input.v_kind > 4.5;
+    if (isBand || isFill || isLens) {
+      let sign: f32 = 1.0;
+      if (isBand) { sign = -1.0; }
+      else if (isLens && lensOutside > 0.5) { sign = -1.0; }
+      const aaW = max(uniform.AaWidthPx, 1.0e-3);
+      const ox = input.v_px.x;
+      const oy = input.v_px.y;
+      const kx = input.v_px.z;
+      const ky = input.v_px.w;
+      const fragPxX = ox + (input.v_inst.x + input.v_pos.x) * kx;
+      const fragPxY = oy + (input.v_inst.y + input.v_pos.y) * ky;
+      let minDistPx2: f32 = 1.0e20;
+      if (isBand || isFill) {
+        const ONE_U: u32 = 1 as u32;
+        const triId = (input.v_klm.x + 0.5) as u32;
+        const lo = bandCandOffsets[triId] as u32;
+        const hi = bandCandOffsets[triId + ONE_U] as u32;
+        for (let i: u32 = lo; i < hi; i = i + ONE_U) {
+          const ciU = bandCandIndices[i] as u32;
+          const ci: f32 = (ciU as number) as f32;
+          minDistPx2 = min(minDistPx2, processCandFacing(ci, fragPxX, fragPxY, input.v_inst.x, input.v_inst.y, ox, oy, kx, ky));
+        }
+      } else {
+        minDistPx2 = min(minDistPx2, processCandFacing(input.v_lensCands.x, fragPxX, fragPxY, input.v_inst.x, input.v_inst.y, ox, oy, kx, ky));
+        minDistPx2 = min(minDistPx2, processCandFacing(input.v_lensCands.y, fragPxX, fragPxY, input.v_inst.x, input.v_inst.y, ox, oy, kx, ky));
+        minDistPx2 = min(minDistPx2, processCandFacing(input.v_lensCands.z, fragPxX, fragPxY, input.v_inst.x, input.v_inst.y, ox, oy, kx, ky));
+      }
+      alpha = clamp(0.5 + sign * sqrt(minDistPx2) / aaW, 0.0, 1.0);
+      if (alpha <= 0.0) discard();
+    }
+    const aa_ = alpha * uniform.PathColor.w;
+    return { Colors: new V4f(uniform.PathColor.x * aa_, uniform.PathColor.y * aa_, uniform.PathColor.z * aa_, aa_) };
+  });
+
+  sdfTextFacingEffectMemo = effect(vsMain, fsMain);
+  return sdfTextFacingEffectMemo;
+}
+
 let alphaOverBlend: BlendState | undefined;
 function alphaOverBlendState(): BlendState {
   if (alphaOverBlend) return alphaOverBlend;
@@ -371,6 +566,10 @@ export interface SdfTextArgs {
   aaWidth: aval<number>;
   /** The shader's debug colouring (1) or the text (0). */
   debug?: aval<number>;
+  /** Face the camera (text.ts `billboard` / `pixelSize`): the
+   *  `TextPixelSize` uniform, 0 for a size in world units. The debug
+   *  colouring is not available in this mode. */
+  facingSize?: aval<number>;
   scope?: SgScopeProps;
 }
 
@@ -407,6 +606,14 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
   const layout = layoutText(font, text, { kerning });
   const emScale = 1 / (font.unitsPerEm || 1);
   const totalAdvance = layout.advance * emScale;
+  const facing = args.facingSize !== undefined;
+  const alignDx
+    = align === "left"  ? +totalAdvance * 0.5
+    : align === "right" ? -totalAdvance * 0.5
+    : 0;
+  // Facing the camera, alignment is in the offsets (the model trafo only
+  // gives the anchor).
+  const offsetDx = facing ? alignDx : 0;
 
   // Group instances by codepoint — one indexed-instanced draw per
   // unique glyph; instance attribute carries (cx, by) per occurrence.
@@ -415,7 +622,7 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
   for (const g of layout.glyphs) {
     const rec = cache.get(g.codepoint);
     if (rec.empty || rec.sdfIndexCount === 0) continue;
-    const cx = g.x * emScale + rec.advance * 0.5 - totalAdvance * 0.5;
+    const cx = g.x * emScale + rec.advance * 0.5 - totalAdvance * 0.5 + offsetDx;
     const by = g.y * emScale;
     let group = groups.get(g.codepoint);
     if (!group) { group = { rec, insts: [] }; groups.set(g.codepoint, group); }
@@ -451,7 +658,7 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
     .add("bandCandOffsets", AVal.constant<IBuffer>(candOffBuf))
     .add("bandCandIndices", AVal.constant<IBuffer>(candIdxBuf));
 
-  const effect = buildSdfTextEffect();
+  const effect = facing ? buildSdfTextFacingEffect() : buildSdfTextEffect();
 
   const colorAval: aval<V4f> = color;
 
@@ -485,17 +692,17 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
     })));
   }
 
-  const alignDx
-    = align === "left"  ? +totalAdvance * 0.5
-    : align === "right" ? -totalAdvance * 0.5
-    : 0;
-  const alignTrafo = alignDx === 0
+  const alignTrafo = alignDx === 0 || facing
     ? undefined
     : Trafo3d.translation(new V3d(alignDx, 0, 0));
 
   const tree = Sg({
     Shader: effect,
-    Uniform: {
+    Uniform: facing ? {
+      PathColor: colorAval,
+      AaWidthPx: aaWidth,
+      TextPixelSize: args.facingSize,
+    } : {
       PathColor: colorAval,
       AaWidthPx: aaWidth,
       // the shader reads it: provided here (off by default), not left
