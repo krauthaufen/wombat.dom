@@ -58,7 +58,8 @@ function acquire(reg: PickRegistry, handlers: EventHandlers[]): number {
 }
 
 describe("PickDispatcher — configurable thresholds", () => {
-  beforeEach(() => { vi.useFakeTimers(); });
+  // `performance` too: a press is timed by its pointer events' timeStamp, which happy-dom takes from performance.now().
+  beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "setInterval", "clearInterval", "Date", "performance"] }); });
   afterEach(() => { vi.useRealTimers(); });
 
   it("override longPressMs to 1000 — a 600 ms hold does NOT fire OnLongPress", async () => {

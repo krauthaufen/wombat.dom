@@ -58,6 +58,9 @@ function pevent(canvas: HTMLCanvasElement, type: string, x: number, y: number, p
   return ev as PointerEvent;
 }
 
+// The clocks vitest fakes by default (its toFake list), for a test that adds `performance` to them.
+const FAKED = ["setTimeout", "clearTimeout", "setImmediate", "clearImmediate", "setInterval", "clearInterval", "Date"] as const;
+
 // We have to await microtasks even with fake timers — readback resolves
 // via Promise.resolve. Microtasks run independently of fake-timer time.
 async function flush(): Promise<void> {
@@ -200,8 +203,34 @@ describe("PickDispatcher tap synthesis", () => {
     detach();
   });
 
-  beforeEach(() => { vi.useFakeTimers(); });
+  // `performance` too: a press is timed by its pointer events' timeStamp, which happy-dom takes from performance.now().
+  beforeEach(() => { vi.useFakeTimers({ toFake: [...FAKED, "performance"] }); });
   afterEach(() => { vi.useRealTimers(); });
+
+  it("a quick click taps even when its picks come back late: the press is timed by its events, not by when their picks resolve", async () => {
+    // pickPixel reads one pick at a time (pickProducer's queue). Here each takes 450 ms, as on a slow machine or under a
+    // heavy scene, so the up's pick resolves 900 ms after the down although the button was down for 50 ms.
+    const reg = new PickRegistry();
+    const log: string[] = [];
+    const id = acquire(reg, { OnTap: () => log.push("tap") });
+    const canvas = makeCanvas();
+    const d = makeDispatcher(reg, canvas);
+    let queue: Promise<unknown> = Promise.resolve();
+    const detach = d.attach(canvas, (cx, cy) => {
+      const next = queue.then(() => new Promise<PickArgminResult>((resolve) => setTimeout(() => resolve(makeRegion(cx, cy, id)), 450)));
+      queue = next;
+      return next;
+    });
+
+    pevent(canvas, "pointerdown", 50, 50);
+    vi.advanceTimersByTime(50);
+    pevent(canvas, "pointerup", 50, 50);
+    await vi.advanceTimersByTimeAsync(1000);
+    await flush();
+
+    expect(log).toEqual(["tap"]);
+    detach();
+  });
 
   it("quick down+up within TAP_MAX_DURATION_MS, no move → fires OnTap", async () => {
     const reg = new PickRegistry();
