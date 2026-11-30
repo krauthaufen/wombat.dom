@@ -788,12 +788,15 @@ export class TraversalState implements IUniformProvider {
   pushPickContext(value: import("./picking/pickContext.js").IPickSubContext): TraversalState { return this.with({ pickSubContext: value }); }
   /** Push an `Sg.Instanced` scope. Validation is the caller's job —
    *  `compile.ts` runs `validateInstancingSubtree` before pushing.
-   *  Stashes the current `model` as `instancingParentModel` and
-   *  resets `model` to identity inside the subtree (Aardvark
-   *  semantics: trafos inside the subtree pre-merge into each
-   *  per-instance trafo; the stashed parent becomes the leaf's
-   *  `ModelTrafo` uniform). */
+   *  With per-instance trafos, stashes the current `model` as
+   *  `instancingParentModel` and resets `model` to identity inside the
+   *  subtree (Aardvark semantics: trafos inside the subtree pre-merge
+   *  into each per-instance trafo; the stashed parent becomes the
+   *  leaf's `ModelTrafo` uniform). Without them nothing pre-merges, so
+   *  `model` is kept and the subtree's trafos compose onto the
+   *  parent's as anywhere else. */
   pushInstancing(node: import("./sg.js").SgInstanced): TraversalState {
+    if (node.trafos === undefined) return this.with({ instancing: node });
     return this.with({
       instancing: node,
       instancingParentModel: this.modelLazy(),
