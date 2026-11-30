@@ -6,9 +6,9 @@ hoists, adaptive fast paths, plain-array double types, small-map
 HashMap. Companion: `scene-templates.md`.
 
 > **Numbers below are the state of 2026-07-17.** Measured again on
-> 2026-11-30 (wombat.dom 0.25.34, wombat.rendering 0.25.27, wombat.adaptive
+> 2026-11-30 (wombat.dom 0.25.38, wombat.rendering 0.25.31, wombat.adaptive
 > 0.3.8): a plain leaf with its own trafo, one uniform and a click handler
-> costs 3.4 KB of JS heap and 1.2 KB of array buffers, and nothing per
+> costs 3.2 KB of JS heap and 1.2 KB of array buffers, and nothing per
 > frame (wombat.fable `examples/HelloMany`, `scripts/leaf-cost.mjs`). Do
 > not quote the 11.7 KB as current.
 
