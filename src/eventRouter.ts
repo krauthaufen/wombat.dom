@@ -98,6 +98,8 @@ export class RegionRouter implements EventRegion {
   /** Pointers that are down OUTSIDE a scene canvas: a drag the host page (or a DOM sibling) began. Their moves and
    *  release over a canvas are not the scene's; see `onRootEvent`. */
   private readonly foreign = new Set<number>();
+  /** Per pointer, the last of its scene-leaf bubbles: each of a pointer's bubbles runs after the one before it. */
+  private readonly bubbleTails = new Map<number, Promise<void>>();
   private readonly windowListeners: Array<[string, EventListener]> = [];
 
   constructor(private readonly root: Element) {
@@ -159,6 +161,7 @@ export class RegionRouter implements EventRegion {
     this.listeners.length = 0;
     this.handlers.clear();
     this.sceneLeaves.clear();
+    this.bubbleTails.clear();
   }
 
   // --- the walk -------------------------------------------------------------
@@ -211,25 +214,31 @@ export class RegionRouter implements EventRegion {
     ev.stopPropagation();
     if (prop.stopped) return;
     const res = leaf.dispatch(name, ev, prop);
-    if (res === undefined) {
-      if (!prop.stopped) this.runPhase(path, "bubble", name, ev, prop, true);
-      return;
-    }
-    // The DOM-world bubble (the camera controller is one) must run even if the
-    // pick never settles. A rejected pick used to strand it silently, and a
-    // hung one strands it forever: the viewport stops responding to input and
-    // no amount of clicking recovers, because every later event waits on its
-    // own stalled dispatch too. Run it on settle — either way — and cap the
-    // wait so a hang degrades to "the camera moved before the pick resolved"
-    // instead of a dead viewport.
-    let bubbled = false;
-    const runBubble = (): void => {
-      if (bubbled || this.disposed) return;
-      bubbled = true;
-      if (!prop.stopped) this.runPhase(path, "bubble", name, ev, prop, true);
+    const bubble = (): void => {
+      if (!this.disposed && !prop.stopped) this.runPhase(path, "bubble", name, ev, prop, true);
     };
-    void res.then(runBubble, runBubble);
-    setTimeout(runBubble, PICK_BUBBLE_TIMEOUT_MS);
+    // A pointer's bubbles run in the order its events came. The DOM handlers
+    // (the camera controller is one) apply a move against the last one they
+    // saw, so a move must bubble after the one before it even when its own
+    // pick settles first; an event the scene took at once waits for them too.
+    const id = (ev as PointerEvent).pointerId;
+    const before = typeof id === "number" ? this.bubbleTails.get(id) : undefined;
+    if (res === undefined && before === undefined) { bubble(); return; }
+    // The DOM-world bubble must run even if the pick never settles. A rejected
+    // pick used to strand it silently, and a hung one strands it forever: the
+    // viewport stops responding to input and no amount of clicking recovers.
+    // Run it on settle — either way — and cap the wait so a hang degrades to
+    // "the camera moved before the pick resolved" instead of a dead viewport.
+    // The cap counts from each event's own dispatch, so waits do not add up
+    // along a pointer's events.
+    const settled = res === undefined ? Promise.resolve() : new Promise<void>((resolve) => {
+      void res.then(() => resolve(), () => resolve());
+      setTimeout(resolve, PICK_BUBBLE_TIMEOUT_MS);
+    });
+    const done = (before === undefined ? settled : Promise.all([before, settled])).then(bubble);
+    if (typeof id !== "number") return;
+    this.bubbleTails.set(id, done);
+    void done.then(() => { if (this.bubbleTails.get(id) === done) this.bubbleTails.delete(id); });
   }
 
   /** Fire one phase's handlers. Returns nothing; sets `prop.stopped`. */
