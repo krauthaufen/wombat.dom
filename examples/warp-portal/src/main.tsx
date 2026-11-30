@@ -107,7 +107,7 @@ for (let j = 0; j < GRID; j++) {
           }
         }}
       >
-        {box({ size: new V3d(0.9, 0.9, 0.9), color: color as aval<V4f> })}
+        {box({ size: new V3d(1.8, 1.8, 1.8), color: color as aval<V4f> })}
       </Sg>
     ) as SgNode;
     holder.node = node;

@@ -849,43 +849,43 @@ type SgQuadProps = QuadOptions & { Color?: V4f | aval<V4f> } & SgScopeProps;
 function SgBox(props: SgBoxProps = {}): SgNode {
   const { size, color: colorOpt, Color, box: boxArg, ...scope } = props;
   const colorFinal = (Color ?? colorOpt) as V4f | aval<V4f> | undefined;
-  // If a Box3d is passed, scope-translate+scale a unit `[0,1]³` cube
-  // to fit, mirroring Aardvark.Dom's `Primitives.Box(box, color)`.
+  const color = colorFinal !== undefined ? { color: colorFinal } : {};
+  // Every form draws the ONE shared `[0,1]³` cube and places it by a
+  // trafo, so all boxes of a scene share their vertex data.
+  //   box   → that Box3d (as Aardvark.Dom's `Primitives.Box(box, color)`)
+  //   size  → centred on the origin, `size` being the full edge lengths
+  //   none  → the unit cube `[0,1]³`
   if (boxArg !== undefined) {
+    const fit = (b: Box3d): Trafo3d => Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min));
     const trafoAval: aval<Trafo3d> = isAValRuntime(boxArg)
-      ? (boxArg as aval<Box3d>).map(b => Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min)))
-      : AVal.constant((() => {
-          const b = boxArg as Box3d;
-          return Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min));
-        })());
+      ? (boxArg as aval<Box3d>).map(fit)
+      : AVal.constant(fit(boxArg as Box3d));
     const inter: aval<IIntersectable> = isAValRuntime(boxArg)
       ? (boxArg as aval<Box3d>).map(b => Intersectable.box(b))
       : AVal.constant(Intersectable.box(boxArg as Box3d));
-    // For a Box3d we want a leaf in `[0,1]³` then the trafo
-    // scales+translates to fit. The default `box()` leaf goes to
-    // `[-size, +size]`, so use size=(0.5,0.5,0.5) and pre-translate
-    // by +(0.5,0.5,0.5) to land in `[0,1]³`.
-    const halfSize = new V3d(0.5, 0.5, 0.5);
-    const leaf = boxLeaf({ size: halfSize, ...(colorFinal !== undefined ? { color: colorFinal } : {}) });
-    const recentre = AVal.constant(Trafo3d.translation(new V3d(0.5, 0.5, 0.5)));
-    return (applyScopeAttrs(leaf, {
+    return (applyScopeAttrs(trafo(trafoAval, boxLeaf(color)), {
       ...(scope as SgScopeProps),
-      Trafo: [recentre, trafoAval],
       Intersectable: autoIntersectable(inter),
     }));
   }
-  const leaf = boxLeaf({
-    ...(size !== undefined ? { size } : {}),
-    ...(colorFinal !== undefined ? { color: colorFinal } : {}),
-  });
-  // Auto-Intersectable from size: bbox spans `[-size, +size]`.
   let augmentedScope: SgScopeProps = scope as SgScopeProps;
+  const bounds = size !== undefined ? centredBox(size) : Box3d.fromMinMax(new V3d(0, 0, 0), new V3d(1, 1, 1));
   if (augmentedScope.Intersectable === undefined) {
-    const s = size ?? new V3d(1, 1, 1);
-    const b = Box3d.fromMinMax(new V3d(-s.x, -s.y, -s.z), new V3d(s.x, s.y, s.z));
-    augmentedScope = { ...augmentedScope, Intersectable: autoIntersectable(Intersectable.box(b)) };
+    augmentedScope = { ...augmentedScope, Intersectable: autoIntersectable(Intersectable.box(bounds)) };
   }
+  const leaf: SgNode = size !== undefined
+    ? trafo(AVal.constant(centredTrafo(size)), boxLeaf(color))
+    : boxLeaf(color);
   return (applyScopeAttrs(leaf, augmentedScope));
+}
+
+/** The box of full edge lengths `size`, centred on the origin. */
+function centredBox(size: V3d): Box3d {
+  return Box3d.fromMinMax(new V3d(-size.x / 2, -size.y / 2, -size.z / 2), new V3d(size.x / 2, size.y / 2, size.z / 2));
+}
+/** Takes the unit cube `[0,1]³` to `centredBox(size)`. */
+function centredTrafo(size: V3d): Trafo3d {
+  return Trafo3d.translation(new V3d(-0.5, -0.5, -0.5)).mul(Trafo3d.scaling(size));
 }
 
 function SgQuad(props: SgQuadProps = {}): SgNode {
@@ -971,29 +971,24 @@ function SgWireOctahedron(props: PrimitiveColorProps & SgScopeProps = {}): SgNod
 function SgWireBox(props: { size?: V3d; box?: Box3d | aval<Box3d> } & PrimitiveColorProps & SgScopeProps = {}): SgNode {
   const { Color, size, box: boxArg, ...scope } = props;
   const handle = getWireBoxGeometry();
-  // The shared wire-box geometry spans `[0,1]³`. Scale via Trafo to
-  // size or the provided Box3d.
+  // The shared wire-box geometry spans `[0,1]³`; placement is as for
+  // `Sg.Box`: `box` → that Box3d, `size` → centred with those edge
+  // lengths, none → the unit cube.
   let scopeProps: SgScopeProps = scope as SgScopeProps;
   let preTrafo: aval<Trafo3d> | undefined;
   if (boxArg !== undefined) {
+    const fit = (b: Box3d): Trafo3d => Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min));
     preTrafo = isAValRuntime(boxArg)
-      ? (boxArg as aval<Box3d>).map(b => Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min)))
-      : AVal.constant((() => {
-          const b = boxArg as Box3d;
-          return Trafo3d.scaling(b.size()).mul(Trafo3d.translation(b.min));
-        })());
+      ? (boxArg as aval<Box3d>).map(fit)
+      : AVal.constant(fit(boxArg as Box3d));
     const inter: aval<IIntersectable> = isAValRuntime(boxArg)
       ? (boxArg as aval<Box3d>).map(b => Intersectable.box(b))
       : AVal.constant(Intersectable.box(boxArg as Box3d));
     if (scopeProps.Intersectable === undefined) scopeProps = { ...scopeProps, Intersectable: autoIntersectable(inter) };
   } else {
-    const s = size ?? new V3d(1, 1, 1);
-    // map [0,1]³ → [-s, s]
-    preTrafo = AVal.constant(
-      Trafo3d.scaling(new V3d(2 * s.x, 2 * s.y, 2 * s.z)).mul(Trafo3d.translation(new V3d(-0.5, -0.5, -0.5)))
-    );
+    if (size !== undefined) preTrafo = AVal.constant(centredTrafo(size));
     if (scopeProps.Intersectable === undefined) {
-      const b = Box3d.fromMinMax(new V3d(-s.x, -s.y, -s.z), new V3d(s.x, s.y, s.z));
+      const b = size !== undefined ? centredBox(size) : Box3d.fromMinMax(new V3d(0, 0, 0), new V3d(1, 1, 1));
       scopeProps = { ...scopeProps, Intersectable: autoIntersectable(Intersectable.box(b)) };
     }
   }

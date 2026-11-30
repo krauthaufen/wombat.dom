@@ -100,6 +100,59 @@ describe("shared geometry caches", () => {
   });
 });
 
+// Where a primitive ends up: the bounds of the shared `[0,1]³` cube
+// under the trafos between the node and its leaf.
+function placedBounds(node: import("../src/scene/index.js").SgNode): { min: V3d; max: V3d } {
+  const trafos: import("@aardworx/wombat.base").Trafo3d[] = [];
+  let n = node;
+  while (n.kind !== "Leaf") {
+    if (n.kind === "Trafo") {
+      const vs = Array.isArray(n.value) ? n.value : [n.value];
+      for (const v of vs) trafos.push(AVal.force(v as never));
+    }
+    n = (n as unknown as { child: never }).child;
+  }
+  let mn = new V3d(Infinity, Infinity, Infinity), mx = new V3d(-Infinity, -Infinity, -Infinity);
+  for (const c of [[0, 0, 0], [1, 1, 1], [1, 0, 0], [0, 1, 0], [0, 0, 1]]) {
+    let p = new V3d(c[0]!, c[1]!, c[2]!);
+    for (let i = trafos.length - 1; i >= 0; i--) p = trafos[i]!.forward.transformPos(p);
+    mn = new V3d(Math.min(mn.x, p.x), Math.min(mn.y, p.y), Math.min(mn.z, p.z));
+    mx = new V3d(Math.max(mx.x, p.x), Math.max(mx.y, p.y), Math.max(mx.z, p.z));
+  }
+  return { min: mn, max: mx };
+}
+function expectBounds(b: { min: V3d; max: V3d }, min: number[], max: number[]): void {
+  expect([b.min.x, b.min.y, b.min.z]).toEqual(min);
+  expect([b.max.x, b.max.y, b.max.z]).toEqual(max);
+}
+function intersectableOf(node: import("../src/scene/index.js").SgNode): unknown {
+  let n = node;
+  while (n.kind !== "Intersectable") n = (n as unknown as { child: never }).child;
+  return n;
+}
+
+describe("box placement", () => {
+  for (const [name, C] of [["Box", Sg.Box], ["WireBox", Sg.WireBox]] as const) {
+    it(`Sg.${name} with size only is centred with those edge lengths`, () => {
+      const node = collectSgChildren(<C size={new V3d(2, 4, 6)}/>);
+      expectBounds(placedBounds(node), [-1, -2, -3], [1, 2, 3]);
+      expect(JSON.stringify(intersectableOf(node))).toBe(JSON.stringify(intersectableOf(
+        collectSgChildren(<C box={Box3d.fromMinMax(new V3d(-1, -2, -3), new V3d(1, 2, 3))}/>))));
+    });
+    it(`Sg.${name} with a Box3d fills that box`, () => {
+      const node = collectSgChildren(<C box={Box3d.fromMinMax(new V3d(1, 2, 3), new V3d(4, 8, 5))}/>);
+      expectBounds(placedBounds(node), [1, 2, 3], [4, 8, 5]);
+    });
+    it(`Sg.${name} without arguments is the unit cube`, () => {
+      expectBounds(placedBounds(collectSgChildren(<C/>)), [0, 0, 0], [1, 1, 1]);
+    });
+  }
+  it("sized boxes share the positions buffer", () => {
+    const a = unwrapToLeaf(collectSgChildren(<Sg.Box size={new V3d(2, 4, 6)}/>));
+    expect(a.vertexAttributes.tryFind("Positions")).toBe(getBoxGeometry().vertexAttrs.tryFind("Positions"));
+  });
+});
+
 describe("auto-Intersectable", () => {
   it("Sg.Box default size wires Box3d intersectable", () => {
     const node = collectSgChildren(<Sg.Box/>);

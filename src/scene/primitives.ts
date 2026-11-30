@@ -28,7 +28,7 @@ const WHITE = new V4f(1, 1, 1, 1);
 // ---------------------------------------------------------------------------
 
 export interface BoxOptions {
-  /** Half-extents along each axis. Default `(1, 1, 1)` → box from -1 to +1. */
+  /** Full edge lengths; the box is then centred on the origin. Without it: the unit cube `[0,1]³`. */
   readonly size?: V3d;
   /** Single colour for the whole box. Default white. */
   readonly color?: V4f | aval<V4f>;
@@ -43,21 +43,16 @@ export interface BoxOptions {
  *   - `Normals   : V3f`
  *   - `Colors    : V4f` (stride-0 broadcast)
  *
- * `size` scales the unit cube spanning `[0,1]³` to span `[-size, +size]`.
- * Identity (default `1,1,1`) yields the `[-1,1]³` cube the old
- * vertex-coloured `box()` used.
+ * Without `size` this is the shared unit cube `[0,1]³`. With `size` it
+ * is a box of those edge lengths centred on the origin, in a positions
+ * buffer of its own (`<Sg.Box size>` uses a trafo and keeps sharing).
  */
 export function box(opts: BoxOptions = {}): SgLeaf {
-  const s = opts.size ?? new V3d(1, 1, 1);
+  const s = opts.size;
   const handle = getBoxGeometry();
 
-  // Old `box()` returned positions in `[-size, +size]`; the new
-  // shared geometry is `[0,1]`. Stretch + recentre per-instance by
-  // building a bespoke positions BufferView. (Hot-path callers
-  // shouldn't pass size at all, hitting the shared-buffer fast-path
-  // below; explicit-size users get a fresh per-instance buffer.)
   let vertexAttrs = handle.vertexAttrs;
-  if (s.x !== 1 || s.y !== 1 || s.z !== 1) {
+  if (s !== undefined) {
     const sharedPos = handle.vertexAttrs.tryFind("Positions")!;
     const baseHost = AVal.force(sharedPos.buffer);
     if (baseHost.kind !== "host") throw new Error("box: shared positions buffer is not host-backed");
@@ -69,9 +64,9 @@ export function box(opts: BoxOptions = {}): SgLeaf {
     );
     const scaled = new Float32Array(baseFloat.length);
     for (let i = 0; i < baseFloat.length; i += 3) {
-      scaled[i]     = (baseFloat[i]!     * 2 - 1) * s.x;
-      scaled[i + 1] = (baseFloat[i + 1]! * 2 - 1) * s.y;
-      scaled[i + 2] = (baseFloat[i + 2]! * 2 - 1) * s.z;
+      scaled[i]     = (baseFloat[i]!     - 0.5) * s.x;
+      scaled[i + 1] = (baseFloat[i + 1]! - 0.5) * s.y;
+      scaled[i + 2] = (baseFloat[i + 2]! - 0.5) * s.z;
     }
     const posView: BufferView = {
       buffer: AVal.constant(IBuffer.fromHost(scaled.buffer)),

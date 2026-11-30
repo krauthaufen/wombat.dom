@@ -22,7 +22,7 @@ describe("primitives", () => {
       if (dc.kind === "indexed") expect(dc.indexCount).toBe(36);
     });
 
-    it("size scales positions to span [-size, +size]", () => {
+    it("size gives a centred box of those edge lengths", () => {
       const leaf = box({ size: new V3d(2, 3, 4) });
       const view = leaf.vertexAttributes.tryFind("Positions")!;
       const data = AVal.force(view.buffer);
@@ -40,9 +40,9 @@ describe("primitives", () => {
         if (positions[i + 1]! > mxy) mxy = positions[i + 1]!;
         if (positions[i + 2]! > mxz) mxz = positions[i + 2]!;
       }
-      expect(mnx).toBeCloseTo(-2, 6); expect(mxx).toBeCloseTo(2, 6);
-      expect(mny).toBeCloseTo(-3, 6); expect(mxy).toBeCloseTo(3, 6);
-      expect(mnz).toBeCloseTo(-4, 6); expect(mxz).toBeCloseTo(4, 6);
+      expect(mnx).toBeCloseTo(-1, 6);   expect(mxx).toBeCloseTo(1, 6);
+      expect(mny).toBeCloseTo(-1.5, 6); expect(mxy).toBeCloseTo(1.5, 6);
+      expect(mnz).toBeCloseTo(-2, 6);   expect(mxz).toBeCloseTo(2, 6);
     });
   });
 
