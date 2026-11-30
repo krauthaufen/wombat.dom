@@ -550,7 +550,9 @@ export function stageNode(node: SgNode): StagedNode {
     registry.set(key, t);
   }
   t.instances++;
-  return { template: t, holes: out.holes };
+  // (a copy of exact size: the list grown by `push` keeps spare room, and a
+  // row holds its holes for its lifetime)
+  return { template: t, holes: out.holes.slice() };
 }
 
 // ---------------------------------------------------------------------------

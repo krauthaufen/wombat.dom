@@ -321,8 +321,17 @@ export class PickRegistry {
     // (a plan-shared proto + per-row own model/tag) — a spread would
     // copy only OWN fields and drop the shared ones. Property reads
     // fall through the chain identically for flat classic literals.
-    const full: LeafPickScope = Object.create(scope as object) as LeafPickScope;
-    (full as { pickId: number }).pickId = pickId;
+    // A flat literal (the classic lowering's) is copied with its id
+    // instead: used as a prototype it would be the only one of its kind,
+    // and the engine keeps a shape of its own for every object that is
+    // (hundreds of bytes per leaf). The copy reads the same.
+    let full: LeafPickScope;
+    if (Object.getPrototypeOf(scope) === Object.prototype) {
+      full = { ...scope, pickId } as LeafPickScope;
+    } else {
+      full = Object.create(scope as object) as LeafPickScope;
+      (full as { pickId: number }).pickId = pickId;
+    }
     this.entries.set(pickId, full);
     this.modes.set(pickId, mode);
     this.observer?.register(full, mode);

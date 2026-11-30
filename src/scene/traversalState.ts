@@ -620,7 +620,8 @@ export class TraversalState implements IUniformProvider {
    * handler-level into its own local frame. */
   pushHandlers(handlers: EventHandlers): TraversalState {
     const entry: LeafPickEntry = { handlers, local2World: this.modelLazy() };
-    return this.with({ handlers: [...this.handlers, entry] });
+    // (`concat`: a list of exactly this length — `[...xs, x]` grows one with spare room)
+    return this.with({ handlers: this.handlers.concat(entry) });
   }
 
   /** `<Sg.Camera>` (M5): set view+proj at the same time. */

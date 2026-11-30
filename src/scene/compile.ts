@@ -38,6 +38,7 @@ import {
   AList, ASet, AVal, AdaptiveObject,
   HashMap, clist, transactIfNecessary,
   AbstractReader, IndexListDelta, ElementSet, ElementRemove,
+  Cache, HashSetDelta, SetOperation,
   type alist, type aset, type aval,
   AdaptiveToken, type Index, type IOpReader,
 } from "@aardworx/wombat.adaptive";
@@ -476,29 +477,40 @@ function lower(
       // constant set never removes, and a dropped reader never says so).
       const live = new LiveSet();
       own(() => live.releaseAll());
-      const direct: aset<GroupEntry> = ASet.mapUse(
-        (child: SgNode) => {
-          const { value, dispose } = collect(opts.picking?.registry, () =>
-            _rowLowering && needsSplit(child)
-              ? splitChild(child, state, opts, anchors)
-              : lowerGroupEntry(child, state, opts, anchors));
-          const e: GroupEntry = { ...value, dispose: both(value.dispose, dispose) };
-          live.add(e.dispose);
-          return e;
-        },
-        (e) => { live.release(e.dispose); },
-        node.children,
-      );
+      const lowerChild = (child: SgNode): GroupEntry => {
+        const { value, dispose } = collect(opts.picking?.registry, () =>
+          _rowLowering && needsSplit(child)
+            ? splitChild(child, state, opts, anchors)
+            : lowerGroupEntry(child, state, opts, anchors));
+        const e: GroupEntry = { ...value, dispose: both(value.dispose, dispose) };
+        live.add(e.dispose);
+        return e;
+      };
+      const releaseChild = (e: GroupEntry): void => { live.release(e.dispose); };
+      // A changeable set of children is read ONCE: a router lowers each
+      // child as it arrives and hands the result straight to the set it
+      // belongs in (a plan's rows, the classic subtrees). The chain of
+      // set operators below did the same in stages, each stage holding
+      // the whole set again (its content and an entry per child).
+      if (_fusedGroups && !node.children.isConstant) {
+        const router = new GroupRouter(node.children, lowerChild, releaseChild, primary);
+        anchors.rowsOf = (a) => router.rows(a);
+        primary.set = { template: undefined, rows: router.rows(primary) };
+        return RenderTree.unordered(
+          RenderTree.rows(primary.set),
+          RenderTree.unorderedFromSet(router.trees()));
+      }
+      const direct: aset<GroupEntry> = ASet.mapUse(lowerChild, releaseChild, node.children);
       // A split child's leaves join the group's own entries (only split
       // children pay for the flattening).
       const entries: aset<GroupEntry> = ASet.union(
         direct.filter((e) => e.sub === undefined),
         direct.choose((e) => e.sub).collect((sub) => sub));
-      anchors.rowsOf = (a) => entries.choose((e) => (e.anchor === a ? e.row : undefined));
-      primary.set = { template: undefined, rows: entries.choose((e) => (e.anchor === primary ? e.row : undefined)) };
+      anchors.rowsOf = (a) => entries.choose((e) => rowOf(e, a));
+      primary.set = { template: undefined, rows: entries.choose((e) => rowOf(e, primary)) };
       const classicTrees = entries.choose((e) => e.tree);
       // further plans' sets, each once
-      const moreSets = entries.choose((e) => (e.anchor !== undefined && e.anchor !== primary ? e.anchor.tree : undefined));
+      const moreSets = entries.choose((e) => planTreeOf(e, primary));
       return RenderTree.unordered(
         RenderTree.rows(primary.set),
         RenderTree.unorderedFromSet(ASet.union(classicTrees, moreSets)));
@@ -1152,6 +1164,165 @@ function lowerGroupEntry(
 }
 
 const _ALWAYS: aval<boolean> = AVal.constant(true);
+
+/** The entry's row, when it belongs to the set of `a`. */
+function rowOf(e: GroupEntry, a: RowAnchor): RenderRow | undefined {
+  return e.anchor === a ? e.row : undefined;
+}
+
+/** The tree of the (further) plan's set the entry's row belongs to: every
+ *  row of such a set names it, the set counts as one. */
+function planTreeOf(e: GroupEntry, primary: RowAnchor): RenderTree | undefined {
+  return e.anchor !== undefined && e.anchor !== primary ? e.anchor.tree : undefined;
+}
+
+let _fusedGroups = true;
+/** TEST-ONLY: lower changeable unordered groups through the chain of set
+ *  operators (the path constant groups take) instead of the router. */
+export function __setFusedGroups(enabled: boolean): void {
+  _fusedGroups = enabled;
+}
+
+const _NO_ROWS: HashSetDelta<RenderRow> = HashSetDelta.empty<RenderRow>();
+const _NO_TREES: HashSetDelta<RenderTree> = HashSetDelta.empty<RenderTree>();
+const _NO_SUBS: HashSetDelta<aset<GroupEntry>> = HashSetDelta.empty<aset<GroupEntry>>();
+
+/**
+ * A changeable unordered group's children, read once and routed. Each
+ * child is lowered when it arrives (`lowerChild`, kept while the child
+ * is in the set, released by `release` when it leaves) and its entry is
+ * told to the one set that takes it: the rows of its plan's set, the
+ * classic subtrees (with the trees of further plans' sets), or — a split
+ * child — the sets of its leaves' entries, which go through the same
+ * three questions as a set of their own.
+ *
+ * The sets handed out (`rows`, `trees`) are ordinary asets: each has one
+ * reader on the router that asks it to catch up and takes what was put
+ * aside for it. The router does its work when the children changed,
+ * whichever set asks first; a change marks every set that has asked
+ * before (they are its outputs), and a set that never asked starts out
+ * of date.
+ */
+class GroupRouter extends AdaptiveObject {
+  private readonly _reader: IOpReader<HashSetDelta<SgNode>>;
+  private readonly _cache: Cache<SgNode, GroupEntry>;
+  private readonly _rowOps = new Map<RowAnchor, SetOperation<RenderRow>[]>();
+  private _treeOps: SetOperation<RenderTree>[] = [];
+  private _subOps: SetOperation<aset<GroupEntry>>[] = [];
+  private _split: aset<GroupEntry> | undefined;
+  private _trees: aset<RenderTree> | undefined;
+
+  constructor(
+    children: aset<SgNode>,
+    lowerChild: (child: SgNode) => GroupEntry,
+    private readonly _release: (e: GroupEntry) => void,
+    private readonly _primary: RowAnchor,
+  ) {
+    super();
+    this._reader = children.getReader();
+    this._cache = new Cache<SgNode, GroupEntry>(lowerChild);
+  }
+
+  /** Catch up with the children; `token` is the asking set's (so a change marks it). */
+  sync(token: AdaptiveToken): void {
+    this.evaluateAlways(token, (tok) => {
+      if (!this.outOfDate) return;
+      this._reader.getChanges(tok).iter((op) => {
+        if (op.count === 1) {
+          this._route(this._cache.invoke(op.value), 1);
+        } else if (op.count === -1) {
+          const r = this._cache.revokeAndGetDeletedUnsafe(op.value);
+          if (r.deleted) this._release(r.value);
+          this._route(r.value, -1);
+        } else {
+          throw new Error("[Sg] unexpected delta count");
+        }
+      });
+    });
+  }
+
+  private _route(e: GroupEntry, count: number): void {
+    if (e.sub !== undefined) {
+      this._subOps.push(new SetOperation(e.sub, count));
+      return;
+    }
+    if (e.anchor !== undefined && e.row !== undefined) {
+      let ops = this._rowOps.get(e.anchor);
+      if (ops === undefined) { ops = []; this._rowOps.set(e.anchor, ops); }
+      ops.push(new SetOperation(e.row, count));
+    }
+    if (e.tree !== undefined) this._treeOps.push(new SetOperation(e.tree, count));
+    const planTree = planTreeOf(e, this._primary);
+    if (planTree !== undefined) this._treeOps.push(new SetOperation(planTree, count));
+  }
+
+  takeRows(a: RowAnchor): HashSetDelta<RenderRow> {
+    const ops = this._rowOps.get(a);
+    if (ops === undefined) return _NO_ROWS;
+    this._rowOps.delete(a);
+    return HashSetDelta.ofArray(ops);
+  }
+  takeTrees(): HashSetDelta<RenderTree> {
+    const ops = this._treeOps;
+    if (ops.length === 0) return _NO_TREES;
+    this._treeOps = [];
+    return HashSetDelta.ofArray(ops);
+  }
+  takeSubs(): HashSetDelta<aset<GroupEntry>> {
+    const ops = this._subOps;
+    if (ops.length === 0) return _NO_SUBS;
+    this._subOps = [];
+    return HashSetDelta.ofArray(ops);
+  }
+
+  /** The entries of split children's leaves (empty without split children). */
+  split(): aset<GroupEntry> {
+    return this._split ??= ASet.ofReader(() => new RouterSubsReader(this)).collect((sub) => sub);
+  }
+  /** The rows of the set of `a`: the group's own and its split children's. */
+  rows(a: RowAnchor): aset<RenderRow> {
+    return ASet.ofReader(() => new RouterRowsReader(this, a));
+  }
+  /** The classic subtrees and the further plans' sets. */
+  trees(): aset<RenderTree> {
+    return this._trees ??= ASet.ofReader(() => new RouterTreesReader(this, this._primary));
+  }
+}
+
+class RouterSubsReader extends AbstractReader<HashSetDelta<aset<GroupEntry>>> {
+  constructor(private readonly _router: GroupRouter) { super(HashSetDelta.empty<aset<GroupEntry>>()); }
+  override compute(tok: AdaptiveToken): HashSetDelta<aset<GroupEntry>> {
+    this._router.sync(tok);
+    return this._router.takeSubs();
+  }
+}
+
+class RouterRowsReader extends AbstractReader<HashSetDelta<RenderRow>> {
+  private readonly _splitRows: IOpReader<HashSetDelta<RenderRow>>;
+  constructor(private readonly _router: GroupRouter, private readonly _anchor: RowAnchor) {
+    super(HashSetDelta.empty<RenderRow>());
+    this._splitRows = _router.split().choose((e) => rowOf(e, _anchor)).getReader();
+  }
+  override compute(tok: AdaptiveToken): HashSetDelta<RenderRow> {
+    this._router.sync(tok);
+    return this._router.takeRows(this._anchor).combine(this._splitRows.getChanges(tok));
+  }
+}
+
+class RouterTreesReader extends AbstractReader<HashSetDelta<RenderTree>> {
+  private readonly _splitTrees: IOpReader<HashSetDelta<RenderTree>>;
+  constructor(private readonly _router: GroupRouter, primary: RowAnchor) {
+    super(HashSetDelta.empty<RenderTree>());
+    const split = _router.split();
+    this._splitTrees = ASet.union(
+      split.choose((e) => e.tree),
+      split.choose((e) => planTreeOf(e, primary))).getReader();
+  }
+  override compute(tok: AdaptiveToken): HashSetDelta<RenderTree> {
+    this._router.sync(tok);
+    return this._router.takeTrees().combine(this._splitTrees.getChanges(tok));
+  }
+}
 
 // ─── Split rows (docs/split-rows.md) ─────────────────────────────────
 // A child of a collection that is row-safe scopes over groups of leaves
