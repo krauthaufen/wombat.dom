@@ -454,7 +454,8 @@ export class PickRegistry {
  * `TransformedIntersectable` wrapper just to read its `boundingBox`.
  */
 function transformBox(local: Box3d, t: Trafo3d): Box3d {
-  if (!local.isValid() || local.isEmpty()) return Box3d.empty;
+  // A flat box (a quad's bounds) is a box like any other; only one with min above max holds nothing.
+  if (!local.isValid()) return Box3d.empty;
   const fwd = t.forward;
   const corners: V3d[] = [
     new V3d(local.min.x, local.min.y, local.min.z),

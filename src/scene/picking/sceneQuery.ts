@@ -151,7 +151,7 @@ export function createSceneQuery(
 /** The parameter range of `ray` inside `box` clipped to [t0, t1], widened a
  *  little (boxes are tight around float geometry); undefined on a miss. */
 function slab(ray: Ray3d, box: import("@aardworx/wombat.base").Box3d, t0: number, t1: number): [number, number] | undefined {
-  if (box.isEmpty()) return undefined;
+  if (!box.isValid()) return undefined;
   const o = [ray.origin.x, ray.origin.y, ray.origin.z];
   const d = [ray.direction.x, ray.direction.y, ray.direction.z];
   const lo = [box.min.x, box.min.y, box.min.z];
