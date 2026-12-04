@@ -1,7 +1,8 @@
 // A DOM participant gets a pointer's events in the order they came. A participant that claims the pointer on its
-// press gets the moves after the claim straight away, skipping the scene pick; a move dispatched before the claim is
-// still waiting for its pick then, and must not be overtaken (a drag handler applies each move against the last one it
-// saw, so the drag would end at the overtaken move).
+// press gets the moves after the claim straight away, skipping the scene pick, without waiting for picks still on
+// their way: a drag follows the pointer however long picks take. A move dispatched before the claim whose pick lands
+// after a later event was delivered is dropped, as any overtaken move is: a drag handler applies each move against the
+// last one it saw, so delivering it would end the drag at the overtaken move.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Trafo3d } from "@aardworx/wombat.base";
@@ -61,7 +62,7 @@ function harness() {
 afterEach(() => { vi.useRealTimers(); document.body.innerHTML = ""; });
 
 describe("a DOM participant keeps a pointer's event order", () => {
-  it("a move after the press's claim waits for a move before it whose pick is still on its way", async () => {
+  it("a move after the press's claim is delivered at once, and a move before it whose pick lands later is dropped", async () => {
     const { canvas, picks, seen } = harness();
     pointer(canvas, "pointerdown", 0);
     pointer(canvas, "pointermove", 10);
@@ -69,8 +70,20 @@ describe("a DOM participant keeps a pointer's event order", () => {
     await flush();
     expect(seen).toEqual(["down 0"]);
     pointer(canvas, "pointermove", 20);
+    expect(seen).toEqual(["down 0", "move 20"]);
     picks[1]!();
     await flush();
+    expect(seen).toEqual(["down 0", "move 20"]);
+  });
+
+  it("a move before the claim whose pick lands first is delivered before the moves after it", async () => {
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    pointer(canvas, "pointermove", 10);
+    picks[0]!();
+    picks[1]!();
+    await flush();
+    pointer(canvas, "pointermove", 20);
     expect(seen).toEqual(["down 0", "move 10", "move 20"]);
   });
 
@@ -83,7 +96,7 @@ describe("a DOM participant keeps a pointer's event order", () => {
     expect(seen).toEqual(["down 0", "move 20"]);
   });
 
-  it("a pick that never settles holds the moves after it for the cap only", async () => {
+  it("a pick that never settles holds none of the moves after it", async () => {
     vi.useFakeTimers();
     const { canvas, picks, seen } = harness();
     pointer(canvas, "pointerdown", 0);
@@ -91,21 +104,20 @@ describe("a DOM participant keeps a pointer's event order", () => {
     picks[0]!();
     await flush();
     pointer(canvas, "pointermove", 20);
-    await flush();
-    expect(seen).toEqual(["down 0"]);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(seen).toEqual(["down 0", "move 20"]);
+    pointer(canvas, "pointermove", 30);
+    expect(seen).toEqual(["down 0", "move 20", "move 30"]);
   });
 
-  it("a cancel waits for the moves before it", async () => {
+  it("a cancel is delivered at once, and a move before it whose pick lands later is dropped", async () => {
     const { canvas, picks, seen } = harness();
     pointer(canvas, "pointerdown", 0);
     pointer(canvas, "pointermove", 10);
     picks[0]!();
     await flush();
     pointer(canvas, "pointercancel", 10);
+    expect(seen).toEqual(["down 0", "cancel 10"]);
     picks[1]!();
     await flush();
-    expect(seen).toEqual(["down 0", "move 10", "cancel 10"]);
+    expect(seen).toEqual(["down 0", "cancel 10"]);
   });
 });
