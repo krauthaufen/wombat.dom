@@ -13,11 +13,11 @@ import { PickRegistry } from "../src/scene/picking/registry.js";
 import { noPixel } from "./pickArgminTestUtil.js";
 import type { PickArgminResult } from "../src/scene/picking/pickArgminCompute.js";
 
-function pointer(el: Element, type: string, x: number, button = 1): void {
+function pointer(el: Element, type: string, x: number, button = 1, id = 1): void {
   const Ctor = (globalThis as { PointerEvent?: typeof PointerEvent }).PointerEvent
             ?? (globalThis as { MouseEvent: typeof MouseEvent }).MouseEvent;
   const ev = new Ctor(type, { clientX: x, clientY: 10, bubbles: true, cancelable: true, button }) as PointerEvent;
-  Object.defineProperty(ev, "pointerId", { value: 1, configurable: true });
+  Object.defineProperty(ev, "pointerId", { value: id, configurable: true });
   Object.defineProperty(ev, "pointerType", { value: "mouse", configurable: true });
   el.dispatchEvent(ev);
 }
@@ -106,6 +106,18 @@ describe("a DOM participant keeps a pointer's event order", () => {
     pointer(canvas, "pointermove", 20);
     pointer(canvas, "pointermove", 30);
     expect(seen).toEqual(["down 0", "move 20", "move 30"]);
+  });
+
+  it("another pointer's move whose pick lands after this pointer's claimed move is still delivered", async () => {
+    const { canvas, picks, seen } = harness();
+    pointer(canvas, "pointerdown", 0);
+    picks[0]!();
+    await flush();
+    pointer(canvas, "pointermove", 15, 1, 2);
+    pointer(canvas, "pointermove", 20);
+    picks[1]!();
+    await flush();
+    expect(seen).toEqual(["down 0", "move 20", "move 15"]);
   });
 
   it("a cancel is delivered at once, and a move before it whose pick lands later is dropped", async () => {
