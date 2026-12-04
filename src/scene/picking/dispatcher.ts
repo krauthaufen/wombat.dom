@@ -76,9 +76,6 @@ export const LONG_PRESS_CANCEL_MOVE_PX = 10;
 export const DRAG_THRESHOLD_PX = 5;
 /** Cursor must rest still over the same scope this long before OnHover fires (ms). */
 export const HOVER_DELAY_MS = 500;
-/** How long one of a pointer's events waits for the ones before it to be delivered before it goes anyway: the cap the
- *  router gives a pick before its DOM bubble (eventRouter.ts `PICK_BUBBLE_TIMEOUT_MS`). */
-const ORDER_WAIT_MS = 250;
 
 /**
  * Per-RenderControl override of the tap/long-press/double-tap/drag/hover
@@ -260,9 +257,6 @@ export class PickDispatcher implements SceneEventDispatch {
   // straight to the owning participant and skip the scene pick.
   private readonly domParticipants: DomParticipant[] = [];
   private readonly domCaptured: Map<number, DomParticipant> = new Map();
-  /** Per pointer, its events still on the way to the walk (a pick, or a delivery waiting for one): an event that skips
-   *  the pick waits for them (see `turnOf`). */
-  private readonly inFlight: Map<number, Set<Promise<void>>> = new Map();
 
   // Tap / long-press synthesis. Per-pointer press state created on
   // pointerdown, finalised at pointerup (or cancelled on big move /
@@ -409,44 +403,15 @@ export class PickDispatcher implements SceneEventDispatch {
     }
   }
 
-  /** When an event of this pointer that skips the pick may be delivered: undefined when none of the pointer's events
-   *  is on the way (deliver now), else once they all have been delivered or `ORDER_WAIT_MS` have passed. A
-   *  participant that claims the pointer gets the moves after the claim straight away, while a move dispatched before
-   *  the claim may still wait for its pick; a drag handler applies each move against the last it saw, so an overtaken
-   *  move would end the drag where it was. The cap counts from each event's own dispatch, so a stalled pick delays a
-   *  drag but does not stop it. */
-  private turnOf(pointerId: number): Promise<void> | undefined {
-    const before = this.inFlight.get(pointerId);
-    if (before === undefined || before.size === 0) return undefined;
-    const all = Promise.all([...before]);
-    return new Promise<void>((resolve) => {
-      void all.then(() => resolve());
-      setTimeout(resolve, ORDER_WAIT_MS);
-    });
-  }
+  /** Per pointer, the sequence number of its newest event delivered without a pick (a claimed move, a cancel): a move
+   *  of that pointer dispatched before it whose pick lands later is dropped as overtaken. Removed once an event of the
+   *  pointer settles through the pick after it (`lastSettledSeq` then covers it). */
+  private readonly deliveredWithoutPick: Map<number, number> = new Map();
 
-  /** Marks one of this pointer's events as on its way; the function returned marks it delivered (or given up), at
-   *  once, so an event dispatched right after does not wait for it. */
-  private startFlight(pointerId: number): () => void {
-    let set = this.inFlight.get(pointerId);
-    if (set === undefined) { set = new Set(); this.inFlight.set(pointerId, set); }
-    let landed!: () => void;
-    const flight = new Promise<void>((resolve) => { landed = resolve; });
-    set.add(flight);
-    return () => {
-      const s = this.inFlight.get(pointerId);
-      if (s !== undefined) { s.delete(flight); if (s.size === 0) this.inFlight.delete(pointerId); }
-      landed();
-    };
-  }
-
-  /** `deliver` once this pointer's events on the way have been delivered (see `turnOf`): at once, returning nothing,
-   *  when there are none. */
-  private afterInFlight(pointerId: number, deliver: () => void): void | Promise<void> {
-    const turn = this.turnOf(pointerId);
-    if (turn === undefined) { deliver(); return; }
-    const landed = this.startFlight(pointerId);
-    return turn.then(() => { try { deliver(); } finally { landed(); } });
+  /** Marks this pointer's event, delivered at once without a pick, as delivered: a move of the pointer dispatched
+   *  before it whose pick lands later cannot move a drag back to where the pointer was. */
+  private deliverNow(pointerId: number): void {
+    this.deliveredWithoutPick.set(pointerId, ++this.seq);
   }
 
   /** Route a raw event straight to the participant holding this pointer's
@@ -478,9 +443,11 @@ export class PickDispatcher implements SceneEventDispatch {
         const owner = this.domCaptured.get(pointerId);
         if (owner !== undefined) {
           if (kind === "OnPointerMove") {
-            // Orbit move: straight to the camera, skip the scene pick, after
-            // this pointer's moves still waiting for theirs.
-            return this.afterInFlight(pointerId, () => this.runDomCaptured(owner, domName, ev));
+            // Orbit move: straight to the camera, skip the scene pick, at
+            // once; a move before it whose pick lands later is dropped.
+            this.deliverNow(pointerId);
+            this.runDomCaptured(owner, domName, ev);
+            return;
           }
           // pointerup (or click/dblclick) while captured: drop the DOM
           // capture and fall through to the FULL walk, so the scene still
@@ -518,20 +485,18 @@ export class PickDispatcher implements SceneEventDispatch {
       // still queued behind the in-flight pick — dropping the click there
       // lost ctrl-clicks a few hundred ms apart).
       const coalesce = kind === "OnPointerMove";
-      const landed = this.startFlight(pointerId);
+      // A move is also overtaken by a later event of its pointer delivered without a pick.
+      const stale = (): boolean => coalesce && (seq < this.lastSettledSeq || seq < (this.deliveredWithoutPick.get(pointerId) ?? 0));
       return resolvePixel(devX, devY, coalesce).then(async (result) => {
-        try {
-          if (coalesce && seq < this.lastSettledSeq) return;
-          const hit = await this.resolve(result, devX, devY);
-          // Portal recursion awaited — a newer event may have settled
-          // meanwhile; drop stale moves (same policy as above).
-          if (coalesce && seq < this.lastSettledSeq) return;
-          if (seq > this.lastSettledSeq) this.lastSettledSeq = seq;
-          this.runUnified(ev, kind, domName, cssX, cssY, hit, rect, sx, sy, pointerId, extProp);
-        } finally {
-          landed();
-        }
-      }, (err: unknown) => { landed(); throw err; });
+        if (stale()) return;
+        const hit = await this.resolve(result, devX, devY);
+        // Portal recursion awaited — a newer event may have settled
+        // meanwhile; drop stale moves (same policy as above).
+        if (stale()) return;
+        if (seq > this.lastSettledSeq) this.lastSettledSeq = seq;
+        if (seq > (this.deliveredWithoutPick.get(pointerId) ?? 0)) this.deliveredWithoutPick.delete(pointerId);
+        this.runUnified(ev, kind, domName, cssX, cssY, hit, rect, sx, sy, pointerId, extProp);
+      });
     };
 
     const onDown   = (e: PointerEvent): void => { void handle(e, "OnPointerDown"); };
@@ -545,9 +510,9 @@ export class PickDispatcher implements SceneEventDispatch {
     // NOTE: no canvas `pointerenter` listener — like Aardvark, scene
     // OnPointerEnter fires ONLY from the differential mechanism
     // (updateHover) on the first pointer event inside the canvas.
-    // A cancel comes after this pointer's events still on their way.
-    const onCancel = (e: PointerEvent): void | Promise<void> => this.afterInFlight(e.pointerId, () => cancel(e));
-    const cancel = (e: PointerEvent): void => {
+    // A cancel is delivered at once; a move before it whose pick lands later is dropped.
+    const onCancel = (e: PointerEvent): void => {
+      this.deliverNow(e.pointerId);
       // Unified walk: a DOM participant holding this pointer (camera
       // orbit) gets the cancel to reset its gesture, then releases.
       if (this.domParticipants.length > 0) {
@@ -682,7 +647,7 @@ export class PickDispatcher implements SceneEventDispatch {
             case "click":       return handle(ev as PointerEvent, "OnClick", prop);
             case "dblclick":    return handle(ev as PointerEvent, "OnDoubleClick", prop);
             case "wheel":       return onWheel(ev as WheelEvent, prop);
-            case "pointercancel": return onCancel(ev as PointerEvent);
+            case "pointercancel": onCancel(ev as PointerEvent); return;
             case "keydown":     onKeyDown(ev as KeyboardEvent, prop); return;
             case "keyup":       onKeyUp(ev as KeyboardEvent, prop); return;
             case "keypress":    onKeyPress(ev as KeyboardEvent, prop); return;
