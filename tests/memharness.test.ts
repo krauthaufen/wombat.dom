@@ -27,13 +27,10 @@ import { PickRegistry } from "../src/scene/picking/registry.js";
 import { PickMetadata } from "../src/scene/picking/pickMetadata.js";
 import type { SgNode } from "../src/scene/sg.js";
 
-// MockGPU straight from the rendering workspace test utils.
-// eslint-disable-next-line @typescript-eslint/ban-ts-comment
-// @ts-ignore — outside the project root, resolved by vite-node
-// Variable specifier: keeps tsc from type-following into the rendering
-// workspace's test utils (different strictness flags); vite-node still
-// resolves it at runtime.
-import { MockGPU } from "/home/schorsch/projects/wombat.rendering/tests/_mockGpu.js";
+// MockGPU straight from the rendering workspace's test utils (MOCK_GPU names
+// the file elsewhere), loaded when the harness runs: the suite also loads
+// this file where that workspace is not checked out.
+const MOCK_GPU = process.env.MOCK_GPU ?? "/home/schorsch/projects/wombat.rendering/tests/_mockGpu.js";
 
 const PARTS = parseInt(process.env.PARTS ?? "20000", 10);
 const PICK = process.env.PICK !== "0";
@@ -57,6 +54,7 @@ const surf = effect(
 
 describe.skipIf(process.env.PARTS === undefined)("memory harness", () => {
   it(`builds ${PARTS} parts pick=${PICK}`, async () => {
+    const { MockGPU } = await import(/* @vite-ignore */ MOCK_GPU);
     const gpu = new MockGPU();
     const runtime = new Runtime({ device: gpu.device, enableDerivedUniforms: true });
     const registry = new PickRegistry();
