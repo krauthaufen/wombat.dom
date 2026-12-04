@@ -65,6 +65,10 @@ export interface SceneTemplate {
   readonly postTrafoHoles: ReadonlyArray<number>;
   /** True when the spine contains an Instanced scope. */
   readonly hasInstancing: boolean;
+  /** Hole indices of generic scope values (render state, pick flags, …):
+   *  a row does not carry them, it draws with its set's template, so a
+   *  set takes only children holding the same values there. */
+  readonly scopeHoles: ReadonlyArray<number>;
   /** effect.id of the innermost Shader scope ON the spine (per-item
    *  effect application — usually hoistable), or undefined. */
   readonly spineEffectId: string | undefined;
@@ -290,6 +294,7 @@ interface WalkOut {
   readonly preTrafoHoles: number[];
   readonly postTrafoHoles: number[];
   hasInstancing: boolean;
+  readonly scopeHoles: number[];
   spineEffectId: string | undefined;
   // fast-row role tracking (see FastRowInfo)
   fastRowSafe: boolean;
@@ -491,7 +496,9 @@ function walk(node: SgNode, out: WalkOut): void {
           }
         }
         parts.push(k + "=");
+        const valueHolesBefore = holes.length;
         encodeValue(rec[k], holes, parts);
+        for (let i = valueHolesBefore; i < holes.length; i++) out.scopeHoles.push(i);
       }
       // A HOLED value on a generic scope (Active, render-state, pick
       // flags, View/Proj, …) varies per row in ways the capture-based
@@ -514,7 +521,7 @@ export function stageNode(node: SgNode): StagedNode {
   const out: WalkOut = {
     parts: [], holes: [], provided: new Set(), uniformHoles: new Map(),
     hasDynamicUniforms: false, hasCamera: false, preTrafoHoles: [], postTrafoHoles: [],
-    hasInstancing: false, spineEffectId: undefined,
+    hasInstancing: false, scopeHoles: [], spineEffectId: undefined,
     fastRowSafe: true, frTagHole: undefined, frCountHole: undefined,
     frInstanceAttrHoles: [], frVertexAttrHoles: [],
     frIndexHole: undefined, frDrawCallHole: undefined, frActiveHoles: [],
@@ -534,6 +541,7 @@ export function stageNode(node: SgNode): StagedNode {
       preTrafoHoles: out.preTrafoHoles,
       postTrafoHoles: out.postTrafoHoles,
       hasInstancing: out.hasInstancing,
+      scopeHoles: out.scopeHoles,
       spineEffectId: out.spineEffectId,
       fastRow:
         out.fastRowSafe && !out.hasDynamicUniforms && out.frDrawCallHole !== undefined

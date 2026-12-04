@@ -892,9 +892,32 @@ interface RowAnchor {
  *  first plan. */
 interface RowAnchors {
   readonly primary: RowAnchor;
-  readonly byPlan: Map<TemplatePlan, RowAnchor>;
+  /** By plan, or by plan and scope values for a template with scope
+   *  holes (anchorKeyOf). */
+  readonly byPlan: Map<TemplatePlan | string, RowAnchor>;
   /** The rows of a further plan's set (from the group's entries). */
   rowsOf?: (a: RowAnchor) => aset<RenderRow>;
+}
+
+// A row draws with its set's template RenderObject: its pipeline state and
+// every other generic scope value come from the set's first child. A child's
+// own generic scope holding an aval (a reactive DepthTest, BlendMode, …) is a
+// hole of its template, not part of its key, so the set is chosen by the plan
+// AND the identity of those values: children holding the same avals share it.
+const _anchorIds = new WeakMap<object, number>();
+let _nextAnchorId = 1;
+function anchorIdOf(v: unknown): string {
+  if ((typeof v !== "object" && typeof v !== "function") || v === null) return `v:${String(v)}`;
+  let id = _anchorIds.get(v);
+  if (id === undefined) { id = _nextAnchorId++; _anchorIds.set(v, id); }
+  return String(id);
+}
+function anchorKeyOf(plan: TemplatePlan, staged: StagedNode): TemplatePlan | string {
+  const holes = staged.template.scopeHoles;
+  if (holes.length === 0) return plan;
+  let key = anchorIdOf(plan);
+  for (const i of holes) key += "|" + anchorIdOf(staged.holes[i]);
+  return key;
 }
 
 /** `pushActive`'s composition for a flag outside a TraversalState. */
@@ -1153,7 +1176,8 @@ function lowerGroupEntry(
     // classic result stays authoritative for everything else —
     // correctness never depends on admission.
     if (obj.heapAsserted !== true) return classic();
-    let anchor = anchors.byPlan.get(plan);
+    const anchorKey = anchorKeyOf(plan, staged);
+    let anchor = anchors.byPlan.get(anchorKey);
     if (anchor === undefined) {
       const fast = captured !== undefined && captured.portal !== true ? captured : null;
       if (anchors.primary.plan === undefined) {
@@ -1173,7 +1197,7 @@ function lowerGroupEntry(
         a.tree = RenderTree.rows(a.set);
         anchor = a;
       }
-      anchors.byPlan.set(plan, anchor);
+      anchors.byPlan.set(anchorKey, anchor);
     }
     const template = anchor.set.template;
     // A row's flag always overrides the prototype's (a first row with a
