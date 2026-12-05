@@ -144,12 +144,16 @@ export interface RenderControlProps {
   /**
    * Existing GPU device. When omitted, the control requests one
    * via `navigator.gpu.requestAdapter() → requestDevice()` on
-   * mount and destroys it on dispose.
+   * mount and destroys it on dispose, and requests the next one when
+   * it is lost. A device given here is the owner's: when it is lost
+   * the control stops drawing and requests none of its own.
    */
   readonly device?: GPUDevice;
   /**
    * Existing Runtime. When omitted, one is constructed from the
-   * device and disposed on unmount.
+   * device and disposed on unmount. A runtime given here is the
+   * owner's: when its device is lost the control stops drawing and
+   * builds none of its own.
    */
   readonly runtime?: Runtime;
 
@@ -333,16 +337,17 @@ export function RenderControl(props: RenderControlProps): import("../jsx-runtime
       if (scope.isDisposed) return;
       const gen = ++generation;
       const genScope = scope.child();
-      // Generations after the first must build their own device/runtime — any
-      // that were handed in via props died with the original.
       initialise(canvas as HTMLCanvasElement, sceneTree, props, genScope, () => {
         // device lost — rebuild, unless this generation is already superseded
-        // or the control went away.
+        // or the control went away. A control given a device or runtime from
+        // outside doesn't own the recovery: it stays stopped, and its owner
+        // decides (it asks for the next device as it asked for the first).
         if (scope.isDisposed || gen !== generation) return;
+        if (props.device !== undefined || props.runtime !== undefined) return;
         console.warn("[RenderControl] device lost — rebuilding");
         genScope.dispose();
         start();
-      }, gen > 1).catch((err) => {
+      }).catch((err) => {
         if (!scope.isDisposed) {
           console.error("[RenderControl] init failed:", err);
         }
@@ -419,16 +424,13 @@ async function initialise(
   props: RenderControlProps,
   scope: import("../scope.js").Scope,
   onDeviceLost?: () => void,
-  /** Rebuild after a device loss: the caller-supplied device (if any) is dead,
-   *  so this generation must request its own. */
-  ignoreProvidedDevice = false,
 ): Promise<void> {
   if (scope.isDisposed) return;
 
   // Acquire a device — either supplied or freshly requested.
   let device: GPUDevice;
   let ownsDevice = false;
-  if (props.device !== undefined && !ignoreProvidedDevice) {
+  if (props.device !== undefined) {
     device = props.device;
   } else {
     if (!("gpu" in navigator)) {
@@ -490,10 +492,9 @@ async function initialise(
     scope.onDispose(() => note.dispose());
   }
 
-  // Runtime — supplied or constructed. A supplied runtime is bound to the
-  // supplied (now dead) device, so a rebuild always constructs its own.
+  // Runtime — supplied or constructed.
   const derivedUniforms = props.enableDerivedUniforms ?? true;
-  const useProvidedRuntime = props.runtime !== undefined && !ignoreProvidedDevice;
+  const useProvidedRuntime = props.runtime !== undefined;
   const runtime = useProvidedRuntime ? props.runtime! : new Runtime({
     device,
     ...(derivedUniforms ? { enableDerivedUniforms: true } : {}),
