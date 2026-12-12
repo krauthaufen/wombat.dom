@@ -99,3 +99,22 @@ for (const [name, make] of Object.entries(targets)) {
     });
   });
 }
+
+describe("renderToPickable — the pick texture follows the producer", () => {
+  it("is a stand-in while the target is not acquired, the producer's while it is", () => {
+    const { runtime } = countingRuntime();
+    const made: unknown[] = [];
+    const device = new Proxy(standIn() as object, {
+      get: (t, key) => key === "createTexture"
+        ? (d: { label?: string }) => { const tex = { label: d.label, width: 1, height: 1, destroy() { /* freed */ } }; made.push(tex); return tex; }
+        : Reflect.get(t, key),
+    }) as unknown as GPUDevice;
+    const r = renderToPickable(runtime, device, Sg.empty, { size });
+    const idle = r.pickTexture.getValue(AdaptiveToken.top);
+    expect(idle.label).toBe("renderToPickable.pickTexture.idle");
+    r.framebuffer.acquire();
+    expect(r.pickTexture.getValue(AdaptiveToken.top)).not.toBe(idle);
+    r.framebuffer.release();
+    expect(r.pickTexture.getValue(AdaptiveToken.top)).toBe(idle);
+  });
+});

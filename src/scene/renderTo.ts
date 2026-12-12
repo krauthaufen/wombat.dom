@@ -129,8 +129,8 @@ export interface RenderToPickableResult extends RenderSceneToResult {
    * G-buffer: slot 0 pickId, slot 1 oct24 view-space normal, slot 2
    * NDC depth (Mode-A pixels; cleared pixels are 0). Sample with
    * `textureLoad` (unfilterable float). Pull it AFTER this frame's
-   * `framebuffer` so the inner render has run, and only while the
-   * target is acquired: there is none otherwise.
+   * `framebuffer` so the inner render has run. While the target is not
+   * acquired there is none: a read then gives a single empty texel.
    */
   readonly pickTexture: aval<GPUTexture>;
 }
@@ -215,12 +215,23 @@ class TaskFramebuffer<P extends TargetPass = TargetPass> extends AdaptiveResourc
 
 /** The pick texture of whichever producer the target has right now. */
 class CurrentPickTexture extends AbstractVal<GPUTexture> {
-  constructor(private readonly producer: () => PickProducer | undefined) { super(); }
+  private _idle: GPUTexture | undefined;
+  constructor(private readonly device: GPUDevice, private readonly producer: () => PickProducer | undefined) { super(); }
   changed(): void { this.outOfDate = true; }
+  /** Frees the stand-in below. */
+  end(): void { this._idle?.destroy(); this._idle = undefined; this.outOfDate = true; }
   override compute(token: AdaptiveToken): GPUTexture {
     const p = this.producer();
-    if (p === undefined) throw new Error("renderToPickable.pickTexture: the target is not acquired");
-    return p.readbackPickTexture.getValue(token);
+    if (p !== undefined) return p.readbackPickTexture.getValue(token);
+    // Not acquired: there is no pick texture. A reader that only looks at
+    // what it was given (a scene classifying its uniforms does, before it
+    // acquires them) gets one texel that says "nothing here".
+    return this._idle ??= this.device.createTexture({
+      label: "renderToPickable.pickTexture.idle",
+      size: { width: 1, height: 1 },
+      format: "rgba32float",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
   }
 }
 
@@ -369,7 +380,7 @@ export function renderToPickable(
   // each time the target is acquired; the pick-id space is the target's
   // own, so the handle given out below stays the same across them.
   const registry = new PickRegistry();
-  const pickTexture = new CurrentPickTexture(() => base.pass);
+  const pickTexture = new CurrentPickTexture(device, () => base.pass);
   const base: TaskFramebuffer<PickProducer> = new TaskFramebuffer<PickProducer>(fbo, () => createPickProducer(runtime, device, {
     framebuffer: fbo,
     size: opts.size,
@@ -417,6 +428,6 @@ export function renderToPickable(
     ...textureAccessors(base, baseSignature, colorName),
     pick,
     pickTexture,
-    dispose(): void { base.end(); },
+    dispose(): void { base.end(); pickTexture.end(); },
   };
 }
