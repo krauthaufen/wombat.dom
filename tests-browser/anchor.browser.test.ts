@@ -257,6 +257,7 @@ describe("<Sg Billboard> / <Sg PixelScale> (real GPU)", () => {
       const r = renderToPickable(runtime, device, scene, {
         size: AVal.constant({ width: W, height: H }), view, proj: AVal.constant(perspective),
       });
+      r.framebuffer.acquire();   // (a target draws only while it is acquired)
       const frame = async (): Promise<void> => { r.framebuffer.getValue(AdaptiveToken.top); await device.queue.onSubmittedWorkDone(); };
       const hitAt = async (x: number, y: number) => (await r.pick.pickAt(x, y))?.hit;
       await frame();

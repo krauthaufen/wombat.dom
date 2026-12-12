@@ -50,6 +50,10 @@ export interface PickProducerOptions {
   readonly clear?: ClearValues;
   /** Color-attachment name in the target signature. Default `"Colors"`. */
   readonly colorAttachmentName?: string;
+  /** The pick-id space to register into. Default: one of the producer's
+   *  own. An offscreen target gives its own, which outlives the producers
+   *  it makes (one per time it is acquired). */
+  readonly registry?: PickRegistry;
 }
 
 export interface PickProducer {
@@ -96,7 +100,7 @@ export function createPickProducer(
   const colorName = opts.colorAttachmentName ?? "Colors";
   let disposed = false;
 
-  const registry = new PickRegistry();
+  const registry = opts.registry ?? new PickRegistry();
   const pickFb = createPickFramebuffer(device, target, { colorAttachmentName: colorName });
 
   // Initial traversal state — viewport + camera + clock up front.

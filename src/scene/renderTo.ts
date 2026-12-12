@@ -19,13 +19,15 @@
 //       `picking/pickContext.ts` and the `PickContext` scene
 //       attribute).
 //
-// Lifetime: the returned textures are ref-counted AdaptiveResources
-// (acquire → allocates the FBO, last release → frees it); `dispose()`
-// tears down the compiled task, the pick artifacts, and the acquired
-// pick ids regardless of outstanding texture refs.
+// Lifetime: the returned textures are ref-counted AdaptiveResources, and
+// the count is the target's whole lifetime: the first acquire allocates
+// the FBO and compiles the scene's render task (with the pick artifacts
+// and pick ids), the last release disposes all of it. A target that is
+// not acquired holds no task and draws nothing. `dispose()` ends the
+// target for good, regardless of outstanding texture refs.
 
 import { LoweringScope } from "./lifetime.js";
-import { AVal, HashMap, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
+import { AbstractVal, AVal, HashMap, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V2i, V4f } from "@aardworx/wombat.base";
 import {
   AdaptiveResource,
@@ -50,6 +52,7 @@ import { globalTime } from "./ambient.js";
 import { arbitratePick, resolveThroughPortals } from "./picking/pickArbitrate.js";
 import type { IRenderPickContext, PortalPickHit } from "./picking/pickContext.js";
 import { createPickProducer, type PickProducer } from "./picking/pickProducer.js";
+import { PickRegistry } from "./picking/registry.js";
 
 // ---------------------------------------------------------------------------
 // Options / results
@@ -126,7 +129,8 @@ export interface RenderToPickableResult extends RenderSceneToResult {
    * G-buffer: slot 0 pickId, slot 1 oct24 view-space normal, slot 2
    * NDC depth (Mode-A pixels; cleared pixels are 0). Sample with
    * `textureLoad` (unfilterable float). Pull it AFTER this frame's
-   * `framebuffer` so the inner render has run.
+   * `framebuffer` so the inner render has run, and only while the
+   * target is acquired: there is none otherwise.
    */
   readonly pickTexture: aval<GPUTexture>;
 }
@@ -140,15 +144,51 @@ export interface RenderToPickableResult extends RenderSceneToResult {
 // before the outer frame's encoder is finished and submitted.
 // ---------------------------------------------------------------------------
 
-class TaskFramebuffer extends AdaptiveResource<IFramebuffer> {
+/** What draws into the target while it is acquired. */
+interface TargetPass {
+  run(token: AdaptiveToken): void;
+  dispose(): void;
+}
+
+class TaskFramebuffer<P extends TargetPass = TargetPass> extends AdaptiveResource<IFramebuffer> {
+  private _pass: P | undefined;
+  private _ended = false;
+
   constructor(
     private readonly fbo: AdaptiveResource<IFramebuffer>,
-    private readonly renderFrame: (token: AdaptiveToken) => void,
-    private readonly isDisposed: () => boolean,
+    /** Compiles the pass: called by the first acquire, and by each first acquire after a last release. */
+    private readonly start: () => P,
+    /** Told when the pass comes and goes. */
+    private readonly changed: () => void = () => { /* nothing else follows the pass */ },
   ) { super(); }
 
-  protected override create(): void { this.fbo.acquire(); }
-  protected override destroy(): void { this.fbo.release(); }
+  /** The pass, while the target is acquired. */
+  get pass(): P | undefined { return this._pass; }
+
+  protected override create(): void {
+    this.fbo.acquire();
+    if (!this._ended) this.setPass(this.start());
+  }
+  protected override destroy(): void {
+    this.setPass(undefined);
+    this.fbo.release();
+  }
+
+  /** Ends the target for good: the pass goes now, and no acquire starts another. */
+  end(): void {
+    this._ended = true;
+    this.setPass(undefined);
+  }
+
+  private setPass(pass: P | undefined): void {
+    const old = this._pass;
+    if (old === pass) return;
+    this._pass = pass;
+    old?.dispose();
+    // (what was handed out belongs to the pass that is gone: the next read computes again)
+    this.outOfDate = true;
+    this.changed();
+  }
 
   /** How many times this target has actually rendered.
    *
@@ -165,11 +205,22 @@ class TaskFramebuffer extends AdaptiveResource<IFramebuffer> {
 
   override compute(token: AdaptiveToken): IFramebuffer {
     const fb = this.fbo.getValue(token);
-    if (!this.isDisposed()) {
-      this.renderFrame(token);
+    if (this._pass !== undefined) {
+      this._pass.run(token);
       this.renders++;
     }
     return fb;
+  }
+}
+
+/** The pick texture of whichever producer the target has right now. */
+class CurrentPickTexture extends AbstractVal<GPUTexture> {
+  constructor(private readonly producer: () => PickProducer | undefined) { super(); }
+  changed(): void { this.outOfDate = true; }
+  override compute(token: AdaptiveToken): GPUTexture {
+    const p = this.producer();
+    if (p === undefined) throw new Error("renderToPickable.pickTexture: the target is not acquired");
+    return p.readbackPickTexture.getValue(token);
   }
 }
 
@@ -263,32 +314,26 @@ export function renderSceneTo(
     .withTime(opts.time ?? globalTime());
 
   const sceneClear = withExtraClears(opts.clear, opts.extraColors);
-  const life = new LoweringScope();
-  const task = runtime.compile(signature, compileScene(scene, {
-    lifetime: life,
-    initialState: initial,
-    ...(opts.defaultEffect !== undefined ? { defaultEffect: opts.defaultEffect } : {}),
-    ...(sceneClear !== undefined ? { clear: sceneClear } : {}),
-  }));
-
-  let disposed = false;
-  const base = new TaskFramebuffer(
-    fbo,
-    (token) => task.run(fbo.getValue(token), token),
-    () => disposed,
-  );
+  const base = new TaskFramebuffer(fbo, () => {
+    const life = new LoweringScope();
+    const task = runtime.compile(signature, compileScene(scene, {
+      lifetime: life,
+      initialState: initial,
+      ...(opts.defaultEffect !== undefined ? { defaultEffect: opts.defaultEffect } : {}),
+      ...(sceneClear !== undefined ? { clear: sceneClear } : {}),
+    }));
+    return {
+      run: (token) => task.run(fbo.getValue(token), token),
+      dispose: () => { task.dispose(); life.dispose(); },
+    };
+  });
 
   return {
     signature,
     size: opts.size,
     framebuffer: base,
     ...textureAccessors(base, signature, colorName),
-    dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      task.dispose();
-      life.dispose();
-    },
+    dispose(): void { base.end(); },
   };
 }
 
@@ -320,8 +365,12 @@ export function renderToPickable(
 
   // The PickProducer wraps the offscreen target exactly like it wraps
   // the canvas attachment in RenderControl — the "target" here is the
-  // base FBO; the producer adds the pickId attachment on top.
-  const producer: PickProducer = createPickProducer(runtime, device, {
+  // base FBO; the producer adds the pickId attachment on top. One is made
+  // each time the target is acquired; the pick-id space is the target's
+  // own, so the handle given out below stays the same across them.
+  const registry = new PickRegistry();
+  const pickTexture = new CurrentPickTexture(() => base.pass);
+  const base: TaskFramebuffer<PickProducer> = new TaskFramebuffer<PickProducer>(fbo, () => createPickProducer(runtime, device, {
     framebuffer: fbo,
     size: opts.size,
     signature: baseSignature,
@@ -332,23 +381,19 @@ export function renderToPickable(
     ...(opts.defaultEffect !== undefined ? { defaultEffect: opts.defaultEffect } : {}),
     ...(pickClear !== undefined ? { clear: pickClear } : {}),
     colorAttachmentName: colorName,
-  });
-
-  let disposed = false;
-  const base = new TaskFramebuffer(
-    fbo,
-    (token) => producer.run(token),
-    () => disposed,
-  );
+    registry,
+  }), () => pickTexture.changed());
 
   const pick: IRenderPickContext = {
     size: opts.size,
     view, proj,
-    registry: producer.registry,
+    registry,
     async pickAt(x: number, y: number): Promise<PortalPickHit | undefined> {
-      if (disposed) return undefined;
+      // (a target nobody draws has nothing under the pointer)
+      const producer = base.pass;
+      if (producer === undefined) return undefined;
       const result = await producer.pickPixel(x, y, false);
-      if (disposed) return undefined;
+      if (base.pass !== producer) return undefined;
       // AVal.force OK: pick-time snapshot — "now" is the caller's tick
       // (same policy as the dispatcher's resolve).
       const v = AVal.force(view);
@@ -358,10 +403,10 @@ export function renderToPickable(
       // Arbitrate in THIS scene, then recurse — the inner scene may
       // itself contain portals (arbitrary nesting, F# parity).
       const hit = await resolveThroughPortals(
-        arbitratePick(result, { devX: x, devY: y }, producer.registry, v, p, viewportSize),
+        arbitratePick(result, { devX: x, devY: y }, registry, v, p, viewportSize),
       );
-      if (hit === undefined || disposed) return undefined;
-      return { hit, registry: hit.registry ?? producer.registry };
+      if (hit === undefined || base.pass !== producer) return undefined;
+      return { hit, registry: hit.registry ?? registry };
     },
   };
 
@@ -371,11 +416,7 @@ export function renderToPickable(
     framebuffer: base,
     ...textureAccessors(base, baseSignature, colorName),
     pick,
-    pickTexture: producer.readbackPickTexture,
-    dispose(): void {
-      if (disposed) return;
-      disposed = true;
-      producer.dispose();
-    },
+    pickTexture,
+    dispose(): void { base.end(); },
   };
 }

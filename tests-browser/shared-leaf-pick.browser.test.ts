@@ -59,6 +59,7 @@ describe("many things sharing one leaf node (real GPU)", () => {
       const r = renderToPickable(runtime, device, Sg.shader(effect(DefaultSurfaces.trafo(), DefaultSurfaces.constantColor(new V4f(1, 1, 1, 1))), Sg.unordered(nodes)), {
         size: AVal.constant({ width: W, height: H }), view: AVal.constant(view), proj: AVal.constant(proj),
       });
+      r.framebuffer.acquire();   // (a target draws only while it is acquired)
       const frame = async (): Promise<void> => {
         r.framebuffer.getValue(AdaptiveToken.top);
         await device.queue.onSubmittedWorkDone();

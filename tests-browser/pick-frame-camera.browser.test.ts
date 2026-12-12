@@ -50,6 +50,7 @@ describe("pick readback carries its frame's camera (real GPU)", () => {
       const r = renderToPickable(runtime, device, Sg.shader(effect(DefaultSurfaces.trafo(), DefaultSurfaces.constantColor(new V4f(1, 1, 1, 1))), Sg.onPointerMove(() => {})(plane)), {
         size: AVal.constant({ width: W, height: H }), view, proj: AVal.constant(proj),
       });
+      r.framebuffer.acquire();   // (a target draws only while it is acquired)
       const x = 90, y = 20;
       const errs: number[] = [], camErrs: number[] = [];
       for (let k = 0; k < 4; k++) {

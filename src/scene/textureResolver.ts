@@ -21,8 +21,8 @@
 // through untouched, a different url installs a different cached
 // `cval`.
 
-import { AVal, cval, transact, type aval } from "@aardworx/wombat.adaptive";
-import { ITexture } from "@aardworx/wombat.rendering/core";
+import { AVal, cval, transact, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
+import { AdaptiveResource, ITexture } from "@aardworx/wombat.rendering/core";
 
 // 8×8 checker, 4 bytes per pixel — magenta / dark grey to be obviously
 // a placeholder (not silently matching a real surface). Built lazily.
@@ -122,11 +122,14 @@ export function resolveTextureAval(src: aval<ITexture>): aval<ITexture> {
   }
   const cached = resolveCache.get(src);
   if (cached !== undefined) return cached;
-  const wrapped = AVal.custom<ITexture>(token => {
-    const t = src.getValue(token);
-    if (t.kind !== "url") return t;
-    return resolveUrl(t).getValue(token);
-  });
+  const resolve = (t: ITexture, token: AdaptiveToken): ITexture =>
+    t.kind !== "url" ? t : resolveUrl(t).getValue(token);
+  // A ref-counted source (an offscreen target's texture) is wrapped as one:
+  // whoever acquires the wrapper acquires the source, which is how the
+  // source learns it is in use.
+  const wrapped: aval<ITexture> = src instanceof AdaptiveResource
+    ? src.derive(resolve)
+    : AVal.custom<ITexture>(token => resolve(src.getValue(token), token));
   resolveCache.set(src, wrapped);
   return wrapped;
 }
