@@ -94,3 +94,32 @@ describe("PickMetadata — dynamic scopes are re-read only when they change", ()
     reads.mockRestore();
   });
 });
+
+describe("PickMetadata — dispose", () => {
+  it("stops watching the dynamic inputs of every registered scope", async () => {
+    const { PickMetadata } = await import("../src/scene/picking/pickMetadata.js");
+    const { AVal, cval } = await import("@aardworx/wombat.adaptive");
+    (globalThis as { GPUBufferUsage?: unknown }).GPUBufferUsage ??= { STORAGE: 128, COPY_DST: 8 };
+    const device = {
+      createBuffer: () => ({ destroy() {} }),
+      queue: { writeBuffer: () => {} },
+    } as unknown as GPUDevice;
+    // A watch held past dispose keeps the metadata, and every scope it lists, reachable from the input.
+    let watching = 0;
+    const counted = <T>(a: ReturnType<typeof cval<T>>) => {
+      const add = (a as unknown as { addMarkingCallback(f: () => void): { dispose(): void } }).addMarkingCallback.bind(a);
+      (a as unknown as { addMarkingCallback(f: () => void): { dispose(): void } }).addMarkingCallback = (f) => {
+        const sub = add(f);
+        watching++;
+        return { dispose() { watching--; sub.dispose(); } };
+      };
+      return a;
+    };
+    const pm = new PickMetadata(device);
+    pm.register({ pickId: 1, active: counted(cval(true)), pixelSnapRadius: AVal.constant(4) } as never, "A");
+    pm.register({ pickId: 2, active: AVal.constant(true), pixelSnapRadius: counted(cval(4)) } as never, "A");
+    expect(watching).toBe(2);
+    pm.dispose();
+    expect(watching).toBe(0);
+  });
+});
