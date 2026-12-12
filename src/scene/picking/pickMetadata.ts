@@ -244,6 +244,11 @@ export class PickMetadata {
   }
 
   dispose(): void {
+    // A watch is a strong callback on its input: left in, it keeps this
+    // metadata and every scope it lists reachable for the input's life.
+    for (const id of [...this.watches.keys()]) this.unwatch(id);
+    this.entries.clear();
+    this.dynamicIds.clear();
     try { this.gpu.destroy(); } catch { /* gone */ }
   }
 }
