@@ -7,7 +7,7 @@ picking framebuffer + pick effect, SceneEvent capture/bubble, focus/key routing)
 auto-instancing (phases 1–4, pixel-perfect parity); symmetric SDF text AA.
 
 Design doc kept: `docs/auto-instancing.md`. Architectural items live in
-`~/claude/wombat-todo.md`.
+`/mnt/box/notes/aardvark-wombat/wombat-todo.md`.
 
 Note: M8 primitive Sg nodes (`<Sg.Box/>` / `Quad` / `Sphere` / `Cylinder` /
 `Cone` + DefaultSurfaces) and M10 (reactive BVH picking + pixel↔BVH fusion) are
