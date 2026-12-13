@@ -5,16 +5,17 @@
 // the host maps back. Replaces the old 33×33 region readback + CPU spiral
 // walk: the readback is constant (40 B) at any radius.
 //
-// Two compute passes over a shared `bestKey: atomic<u32>`:
-//   findMin — one invocation per disc pixel, across as many workgroups as
-//     needed (full GPU utilisation; NOT a single workgroup). Each VALID
-//     candidate does `atomicMin(bestKey, key)` where
-//         key = (dist² << SHIFT) | discLocalIndex
-//     dist² dominates; the disc-local index is the tie-break. Within the
-//     disc, ascending disc-local index == ascending (py·W+px), so this
-//     matches the JS reference's tie-break exactly.
-//   decode — one invocation: unpacks the winning (dist², index), decodes
-//     the pixel, reads its 4 slots + the centre pixel (hover), writes the
+// Two compute passes, no atomics (so the same kernel runs on WebGL2,
+// where wombat.rendering draws a compute pass):
+//   findMin — one invocation per ROW of the disc's bounding square. It
+//     walks the row and writes the row's best key to `rowBest[row]`. A
+//     key is two words compared in order:
+//         x = (prioritySlot << 14) | dist²,  y = discLocalIndex
+//     so priority dominates, then dist², then the disc-local index as the
+//     tie-break. Within the disc, ascending disc-local index == ascending
+//     (py·W+px), so this matches the JS reference's tie-break exactly.
+//   decode — one invocation: takes the least key of the rows, decodes the
+//     pixel, reads its 4 slots + the centre pixel (hover), writes the
 //     result struct.
 //
 // Validity, per candidate pixel:
@@ -26,17 +27,13 @@
 // There is NO 3×3 neighbour (MSAA) check: MSAA pickIds are resolved
 // upstream by `pickResolveCompute`'s majority vote (averaging ids is
 // nonsense), and the non-MSAA path is single-sample, so averaged-id
-// pixels never reach here. Dropping the check makes each thread a single
-// texture load + atomicMin — embarrassingly parallel, so a large radius
-// stays cheap. (It does make 1px slivers pickable, which the old 3×3
-// guard rejected — an intentional behaviour change.)
+// pixels never reach here. (It does make 1px slivers pickable, which the
+// old 3×3 guard rejected — an intentional behaviour change.)
 //
-// RADIUS is a runtime uniform (the search window), capped at RMAX by the
-// packing budget: dist² ≤ RMAX² must fit in (32-SHIFT) bits and the disc-
-// local index ≤ (2·RMAX+1)² must fit in SHIFT bits. SHIFT=17, RMAX=127:
-// (255)² = 65025 < 2^17, and 127² = 16129 < 2^15. One pipeline serves any
-// radius ≤ 127 with no recompile. Per-scope radius stays fully flexible
-// via the metadata buffer; this is just the window ceiling.
+// RADIUS is a runtime uniform (the search window), capped at RMAX = 127:
+// dist² ≤ 127² = 16129 fits the 14 bits it has in a key. One pipeline
+// serves any radius ≤ 127 with no recompile. Per-scope radius stays fully
+// flexible via the metadata buffer; this is just the window ceiling.
 
 /** Largest radius the packed-key budget supports at runtime. */
 import type { aval } from "@aardworx/wombat.adaptive";
@@ -67,8 +64,10 @@ const R_SLOT0 = 4; // f32×4: raw winning pixel slots 0..3
 const R_CENTER_SLOT0 = 8; // f32: raw slot0 exactly under the cursor (hover, even if invalid)
 // index 9 is padding
 
-// Packing: key = (dist² << SHIFT) | discLocalIndex.
-const SHIFT = 17;
+// A key's first word: (prioritySlot << D2_BITS) | dist² (dist² ≤ 127² < 2^14).
+const D2_BITS = 14;
+/** Invocations a workgroup of the rows pass. */
+const ROWS_WORKGROUP = 64;
 
 /** Decoded host-side view of the kernel's result buffer. */
 /**
@@ -122,7 +121,7 @@ export function decodeArgminResult(buf: ArrayBuffer): PickArgminResult {
 }
 
 export function buildPickArgminWgsl(): string {
-  return `// Auto-generated multi-workgroup pick argmin. SHIFT=${SHIFT}, RMAX=${PICK_ARGMIN_MAX_RADIUS}.
+  return `// Pick argmin, a row of the disc an invocation. RMAX=${PICK_ARGMIN_MAX_RADIUS}.
 @group(0) @binding(0) var pickTex: texture_2d<f32>;
 
 struct Params {
@@ -138,11 +137,14 @@ struct Params {
 // radius<0 ⇒ invalid; priority clamped to [-8, 7], default 0.
 @group(0) @binding(2) var<storage, read> metadata: array<vec4<f32>>;
 
-// One packed winner key PER PRIORITY LEVEL — slot 0 is the highest
-// priority (+7), slot 15 the lowest (-8). Key: (dist² << SHIFT) |
-// discLocalIndex, atomicMin per slot; decode takes the first non-empty
-// slot from the top, i.e. HIGHEST PRIORITY WINS, ties by distance.
-@group(0) @binding(3) var<storage, read_write> bestKey: array<atomic<u32>, 16>;
+// The best key of every row of the disc, written by findMin and read by
+// decode. A key is two words compared in order: x = (prioritySlot << 14)
+// | dist², y = discLocalIndex. Priority slot 0 is the highest priority
+// (+7), 15 the lowest (-8), so the least key is the highest priority,
+// then the nearest, then the least disc-local index. No atomics: every
+// invocation writes its own element (this also runs on WebGL2, where
+// wombat.rendering draws a compute pass with a vertex shader).
+@group(0) @binding(3) var<storage, read_write> rowBest: array<vec2<u32>, ${2 * PICK_ARGMIN_MAX_RADIUS + 1}>;
 
 struct Result {
   found: u32,
@@ -158,7 +160,7 @@ struct Result {
 };
 @group(0) @binding(4) var<storage, read_write> result: Result;
 
-const SHIFT: u32 = ${SHIFT}u;
+const D2_BITS: u32 = ${D2_BITS}u;
 const NO_WINNER: u32 = 0xffffffffu;
 
 // load slot0 at (x,y); out-of-bounds reads as 0 (= no hit).
@@ -167,58 +169,58 @@ fn loadSlot0(x: i32, y: i32) -> f32 {
   return textureLoad(pickTex, vec2<i32>(x, y), 0).x;
 }
 
-@compute @workgroup_size(256)
+@compute @workgroup_size(${ROWS_WORKGROUP})
 fn findMin(@builtin(global_invocation_id) gid: vec3<u32>) {
   let R: i32 = params.radius;
   let SIDE: i32 = 2 * R + 1;
-  let k: i32 = i32(gid.x);
-  if (k >= SIDE * SIDE) { return; }
-  let dx: i32 = (k % SIDE) - R;
-  let dy: i32 = (k / SIDE) - R;
-  let d2i: i32 = dx * dx + dy * dy;
-  if (d2i > R * R) { return; }                 // reject the bounding square's corners
-  let s0: f32 = loadSlot0(params.cx + dx, params.cy + dy);
-  if (s0 == 0.0) { return; }
-  let absId: u32 = u32(abs(s0));
-  let md: vec4<f32> = metadata[absId];
-  let effR: f32 = md.x;
-  let d2f: f32 = f32(d2i);
-  if (effR < 0.0 || d2f > effR * effR) { return; }      // snap radius (folds active/noEvents)
-  let pixSign: f32 = select(1.0, -1.0, s0 < 0.0);
-  if (pixSign != md.y) { return; }                       // mode-sign gate
-  let slot: u32 = u32(7 - clamp(i32(md.z), -8, 7));      // priority → key slot
-  // disc-local index is monotonic in (dy, dx) ⇒ matches a (py·W+px) tie-break.
-  let discIdx: u32 = u32((dy + R) * SIDE + (dx + R));
-  atomicMin(&bestKey[slot], (u32(d2i) << SHIFT) | discIdx);
+  let row: i32 = i32(gid.x);
+  if (row >= SIDE) { return; }
+  let dy: i32 = row - R;
+  var bestHi: u32 = NO_WINNER;
+  var bestLo: u32 = NO_WINNER;
+  for (var c: i32 = 0; c < SIDE; c = c + 1) {
+    let dx: i32 = c - R;
+    let d2i: i32 = dx * dx + dy * dy;
+    if (d2i > R * R) { continue; }                 // reject the bounding square's corners
+    let s0: f32 = loadSlot0(params.cx + dx, params.cy + dy);
+    if (s0 == 0.0) { continue; }
+    let absId: u32 = u32(abs(s0));
+    let md: vec4<f32> = metadata[absId];
+    let effR: f32 = md.x;
+    if (effR < 0.0 || f32(d2i) > effR * effR) { continue; }   // snap radius (folds active/noEvents)
+    let pixSign: f32 = select(1.0, -1.0, s0 < 0.0);
+    if (pixSign != md.y) { continue; }                         // mode-sign gate
+    let slot: u32 = u32(7 - clamp(i32(md.z), -8, 7));          // priority → key slot
+    let hi: u32 = (slot << D2_BITS) | u32(d2i);
+    // disc-local index is monotonic in (dy, dx) ⇒ matches a (py·W+px) tie-break.
+    let lo: u32 = u32(row * SIDE + c);
+    if (hi < bestHi || (hi == bestHi && lo < bestLo)) { bestHi = hi; bestLo = lo; }
+  }
+  rowBest[row] = vec2<u32>(bestHi, bestLo);
 }
 
 @compute @workgroup_size(1)
 fn decode() {
   let R: i32 = params.radius;
   let SIDE: i32 = 2 * R + 1;
-  result.centerSlot0 = loadSlot0(params.cx, params.cy);
-  // first non-empty slot from the top = highest-priority winner
-  var key: u32 = NO_WINNER;
-  for (var s: u32 = 0u; s < 16u; s = s + 1u) {
-    let k = atomicLoad(&bestKey[s]);
-    if (k != NO_WINNER) { key = k; break; }
+  var bestHi: u32 = NO_WINNER;
+  var bestLo: u32 = NO_WINNER;
+  for (var r: i32 = 0; r < SIDE; r = r + 1) {
+    let k: vec2<u32> = rowBest[r];
+    if (k.x < bestHi || (k.x == bestHi && k.y < bestLo)) { bestHi = k.x; bestLo = k.y; }
   }
-  if (key == NO_WINNER) {
-    result.found = 0u;
-    result.px = 0; result.py = 0; result.dist2 = 0.0;
-    result.slot0 = 0.0; result.slot1 = 0.0; result.slot2 = 0.0; result.slot3 = 0.0;
-    return;
+  var res: Result;
+  res.centerSlot0 = loadSlot0(params.cx, params.cy);
+  if (bestHi != NO_WINNER) {
+    let discIdx: i32 = i32(bestLo);
+    let px: i32 = params.cx + (discIdx % SIDE) - R;
+    let py: i32 = params.cy + (discIdx / SIDE) - R;
+    let s: vec4<f32> = textureLoad(pickTex, vec2<i32>(clamp(px, 0, params.width - 1), clamp(py, 0, params.height - 1)), 0);
+    res.found = 1u;
+    res.px = px; res.py = py; res.dist2 = f32(bestHi & ((1u << D2_BITS) - 1u));
+    res.slot0 = s.x; res.slot1 = s.y; res.slot2 = s.z; res.slot3 = s.w;
   }
-  let discIdx: i32 = i32(key & ((1u << SHIFT) - 1u));
-  let d2: i32 = i32(key >> SHIFT);
-  let dx: i32 = (discIdx % SIDE) - R;
-  let dy: i32 = (discIdx / SIDE) - R;
-  let px: i32 = params.cx + dx;
-  let py: i32 = params.cy + dy;
-  let s: vec4<f32> = textureLoad(pickTex, vec2<i32>(clamp(px, 0, params.width - 1), clamp(py, 0, params.height - 1)), 0);
-  result.found = 1u;
-  result.px = px; result.py = py; result.dist2 = f32(d2);
-  result.slot0 = s.x; result.slot1 = s.y; result.slot2 = s.z; result.slot3 = s.w;
+  result = res;
 }
 `;
 }
@@ -496,9 +498,9 @@ export function createPickArgminCompute(device: GPUDevice): PickArgminCompute {
     label: "pick.argmin.params",
   });
   const bestKey = device.createBuffer({
-    size: 64, // 16 priority slots × u32
-    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    label: "pick.argmin.bestKey",
+    size: (2 * PICK_ARGMIN_MAX_RADIUS + 1) * 8, // a key (two words) a row of the largest disc
+    usage: GPUBufferUsage.STORAGE,
+    label: "pick.argmin.rowBest",
   });
   const result = device.createBuffer({
     size: PICK_ARGMIN_RESULT_BYTES,
@@ -515,7 +517,6 @@ export function createPickArgminCompute(device: GPUDevice): PickArgminCompute {
     compute(encoder, pickView, metadataBuffer, cx, cy, width, height, radius): void {
       const r = Math.max(0, Math.min(PICK_ARGMIN_MAX_RADIUS, Math.floor(radius ?? PICK_SNAP_RADIUS)));
       device.queue.writeBuffer(params, 0, new Int32Array([cx | 0, cy | 0, width | 0, height | 0, r]));
-      device.queue.writeBuffer(bestKey, 0, new Uint32Array(16).fill(0xffffffff));
       const bg = device.createBindGroup({
         layout,
         entries: [
@@ -527,7 +528,7 @@ export function createPickArgminCompute(device: GPUDevice): PickArgminCompute {
         ],
       });
       const side = 2 * r + 1;
-      const groups = Math.ceil((side * side) / 256);
+      const groups = Math.ceil(side / ROWS_WORKGROUP);
       const find = encoder.beginComputePass({ label: "pick.argmin.findMin" });
       find.setPipeline(findMin);
       find.setBindGroup(0, bg);
