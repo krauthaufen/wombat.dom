@@ -41,6 +41,7 @@
 /** Largest radius the packed-key budget supports at runtime. */
 import type { aval } from "@aardworx/wombat.adaptive";
 import type { Trafo3d } from "@aardworx/wombat.base";
+import { isGL, storageWidthLog2Of } from "@aardworx/wombat.rendering";
 
 export const PICK_ARGMIN_MAX_RADIUS = 127;
 
@@ -280,7 +281,214 @@ export interface PickArgminCompute {
   dispose(): void;
 }
 
+// ─── WebGL2 ──────────────────────────────────────────────────────────────
+//
+// No compute stage and no atomics there. The same argmin as two fragment
+// passes (GLSL for wombat.rendering's WebGL2 device, bindings in `//#wgl`
+// lines):
+//   rows   — a 1 × SIDE strip: fragment `row` takes the best key of the
+//     disc's row `row`. A key is two words compared in order:
+//     hi = (prioritySlot << 14) | dist², lo = discLocalIndex, so the least
+//     key is the highest priority, then the nearest, then the same
+//     tie-break as the compute kernel.
+//   decode — ten fragments, the words of the result struct, drawn into
+//     the result buffer (a storage buffer is a texture of words on that
+//     device): each takes the least key of the strip and decodes it.
+
+const GL_VS = `#version 300 es
+precision highp float;
+void main() {
+    gl_Position = vec4(float((gl_VertexID << 1) & 2) * 2.0 - 1.0, float(gl_VertexID & 2) * 2.0 - 1.0, 0.0, 1.0);
+}
+//#wgl stage vertex
+`;
+
+const GL_HEAD = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp usampler2D;
+layout(std140) uniform Params { int cx; int cy; int width; int height; int radius; };
+uniform sampler2D pickTex;
+const uint NO_WINNER = 0xffffffffu;
+float loadSlot0(int x, int y) {
+    if (x < 0 || y < 0 || x >= width || y >= height) return 0.0;
+    return texelFetch(pickTex, ivec2(x, y), 0).x;
+}
+`;
+
+function glRowsFs(shift: number): string {
+  const mask = ((1 << shift) - 1) >>> 0;
+  return `${GL_HEAD}
+uniform usampler2D metadata;
+float meta(uint w) { return uintBitsToFloat(texelFetch(metadata, ivec2(int(w & ${mask}u), int(w >> ${shift}u)), 0).r); }
+layout(location = 0) out uvec4 o;
+void main() {
+    int R = radius;
+    int SIDE = 2 * R + 1;
+    int dy = int(gl_FragCoord.y) - R;
+    uint bestHi = NO_WINNER, bestLo = NO_WINNER;
+    for (int c = 0; c < SIDE; c++) {
+        int dx = c - R;
+        int d2i = dx * dx + dy * dy;
+        if (d2i > R * R) continue;
+        float s0 = loadSlot0(cx + dx, cy + dy);
+        if (s0 == 0.0) continue;
+        uint absId = uint(abs(s0));
+        float effR = meta(absId * 4u);
+        if (effR < 0.0 || float(d2i) > effR * effR) continue;
+        if ((s0 < 0.0 ? -1.0 : 1.0) != meta(absId * 4u + 1u)) continue;
+        uint slot = uint(7 - clamp(int(meta(absId * 4u + 2u)), -8, 7));
+        uint hi = (slot << 14u) | uint(d2i);
+        uint lo = uint((dy + R) * SIDE + (dx + R));
+        if (hi < bestHi || (hi == bestHi && lo < bestLo)) { bestHi = hi; bestLo = lo; }
+    }
+    o = uvec4(bestHi, bestLo, 0u, 0u);
+}
+//#wgl stage fragment
+//#wgl tex 0 0 pickTex
+//#wgl ubo 0 1 Params
+//#wgl storage 0 2 metadata
+`;
+}
+
+const GL_DECODE_FS = `${GL_HEAD}
+uniform usampler2D rows;
+layout(location = 0) out uvec4 o;
+void main() {
+    int R = radius;
+    int SIDE = 2 * R + 1;
+    uint bestHi = NO_WINNER, bestLo = NO_WINNER;
+    for (int r = 0; r < SIDE; r++) {
+        uvec2 k = texelFetch(rows, ivec2(0, r), 0).xy;
+        if (k.x < bestHi || (k.x == bestHi && k.y < bestLo)) { bestHi = k.x; bestLo = k.y; }
+    }
+    int word = int(gl_FragCoord.x);
+    uint v = 0u;
+    if (word == ${R_CENTER_SLOT0}) v = floatBitsToUint(loadSlot0(cx, cy));
+    else if (bestHi != NO_WINNER) {
+        int discIdx = int(bestLo);
+        int px = cx + (discIdx % SIDE) - R;
+        int py = cy + (discIdx / SIDE) - R;
+        vec4 s = texelFetch(pickTex, ivec2(clamp(px, 0, width - 1), clamp(py, 0, height - 1)), 0);
+        if (word == ${R_FOUND}) v = 1u;
+        else if (word == ${R_PX}) v = uint(px);
+        else if (word == ${R_PY}) v = uint(py);
+        else if (word == ${R_DIST2}) v = floatBitsToUint(float(bestHi & 0x3fffu));
+        else if (word >= ${R_SLOT0} && word < ${R_SLOT0} + 4) v = floatBitsToUint(s[word - ${R_SLOT0}]);
+    }
+    o = uvec4(v);
+}
+//#wgl stage fragment
+//#wgl tex 0 0 pickTex
+//#wgl ubo 0 1 Params
+//#wgl tex 0 3 rows
+`;
+
+interface GLCacheEntry {
+  rows: GPURenderPipeline; decode: GPURenderPipeline;
+  rowsLayout: GPUBindGroupLayout; decodeLayout: GPUBindGroupLayout;
+}
+const glPipelineCache: WeakMap<GPUDevice, GLCacheEntry> = new WeakMap();
+
+function getOrBuildGLEntry(device: GPUDevice): GLCacheEntry {
+  const cached = glPipelineCache.get(device);
+  if (cached !== undefined) return cached;
+  const F = GPUShaderStage.FRAGMENT;
+  const tex = (binding: number, sampleType: GPUTextureSampleType): GPUBindGroupLayoutEntry =>
+    ({ binding, visibility: F, texture: { sampleType, viewDimension: "2d", multisampled: false } });
+  const rowsLayout = device.createBindGroupLayout({
+    label: "pick.argmin.gl.rows.bgl",
+    entries: [
+      tex(0, "unfilterable-float"),
+      { binding: 1, visibility: F, buffer: { type: "uniform" } },
+      { binding: 2, visibility: F, buffer: { type: "read-only-storage" } },
+    ],
+  });
+  const decodeLayout = device.createBindGroupLayout({
+    label: "pick.argmin.gl.decode.bgl",
+    entries: [tex(0, "unfilterable-float"), { binding: 1, visibility: F, buffer: { type: "uniform" } }, tex(3, "uint")],
+  });
+  const vs = device.createShaderModule({ code: GL_VS, label: "pick.argmin.gl.vs" });
+  const pipeline = (label: string, layout: GPUBindGroupLayout, code: string, format: GPUTextureFormat): GPURenderPipeline =>
+    device.createRenderPipeline({
+      label,
+      layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }),
+      vertex: { module: vs, entryPoint: "main", buffers: [] },
+      fragment: { module: device.createShaderModule({ code, label: `${label}.fs` }), entryPoint: "main", targets: [{ format }] },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+    });
+  const entry: GLCacheEntry = {
+    rows: pipeline("pick.argmin.gl.rows", rowsLayout, glRowsFs(storageWidthLog2Of(device)), "rgba32uint"),
+    decode: pipeline("pick.argmin.gl.decode", decodeLayout, GL_DECODE_FS, "r32uint"),
+    rowsLayout, decodeLayout,
+  };
+  glPipelineCache.set(device, entry);
+  return entry;
+}
+
+function createPickArgminGL(device: GPUDevice): PickArgminCompute {
+  const { rows, decode, rowsLayout, decodeLayout } = getOrBuildGLEntry(device);
+  const SIDE_MAX = 2 * PICK_ARGMIN_MAX_RADIUS + 1;
+  const params = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST, label: "pick.argmin.params" });
+  const strip = device.createTexture({
+    size: [1, SIDE_MAX, 1], format: "rgba32uint", label: "pick.argmin.rows",
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+  });
+  const stripView = strip.createView();
+  const result = device.createBuffer({
+    size: PICK_ARGMIN_RESULT_BYTES, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC, label: "pick.argmin.result",
+  });
+  const readback = device.createBuffer({
+    size: PICK_ARGMIN_RESULT_BYTES, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ, label: "pick.argmin.readback",
+  });
+  const resultTexture = (device as unknown as { storageTexture(b: GPUBuffer): GPUTexture }).storageTexture(result);
+  return {
+    compute(encoder, pickView, metadataBuffer, cx, cy, width, height, radius): void {
+      const r = Math.max(0, Math.min(PICK_ARGMIN_MAX_RADIUS, Math.floor(radius ?? PICK_SNAP_RADIUS)));
+      device.queue.writeBuffer(params, 0, new Int32Array([cx | 0, cy | 0, width | 0, height | 0, r]));
+      const side = 2 * r + 1;
+      const a = encoder.beginRenderPass({ label: "pick.argmin.gl.rows", colorAttachments: [{ view: stripView, loadOp: "load", storeOp: "store" }] });
+      a.setPipeline(rows);
+      a.setBindGroup(0, device.createBindGroup({ layout: rowsLayout, entries: [
+        { binding: 0, resource: pickView }, { binding: 1, resource: { buffer: params } }, { binding: 2, resource: { buffer: metadataBuffer } },
+      ] }));
+      a.setScissorRect(0, 0, 1, side);
+      a.draw(3);
+      a.end();
+      const b = encoder.beginRenderPass({ label: "pick.argmin.gl.decode", colorAttachments: [{ view: resultTexture.createView(), loadOp: "load", storeOp: "store" }] });
+      b.setPipeline(decode);
+      b.setBindGroup(0, device.createBindGroup({ layout: decodeLayout, entries: [
+        { binding: 0, resource: pickView }, { binding: 1, resource: { buffer: params } }, { binding: 3, resource: stripView },
+      ] }));
+      b.setScissorRect(0, 0, PICK_ARGMIN_RESULT_BYTES / 4, 1);
+      b.draw(3);
+      b.end();
+    },
+    copyResult(encoder): void {
+      encoder.copyBufferToBuffer(result, 0, readback, 0, PICK_ARGMIN_RESULT_BYTES);
+    },
+    async read(): Promise<PickArgminResult | undefined> {
+      try {
+        await readback.mapAsync(GPUMapMode.READ);
+        const out = decodeArgminResult(readback.getMappedRange().slice(0));
+        readback.unmap();
+        return out;
+      } catch {
+        return undefined;
+      }
+    },
+    dispose(): void {
+      try { params.destroy(); } catch { /* gone */ }
+      try { strip.destroy(); } catch { /* gone */ }
+      try { result.destroy(); } catch { /* gone */ }
+      try { readback.destroy(); } catch { /* gone */ }
+    },
+  };
+}
+
 export function createPickArgminCompute(device: GPUDevice): PickArgminCompute {
+  if (isGL(device)) return createPickArgminGL(device);
   const { findMin, decode, layout } = getOrBuildEntry(device);
   const params = device.createBuffer({
     size: 32, // 5×i32, padded to a 16-byte multiple

@@ -27,9 +27,10 @@ import { probeDelay } from "./lifetime.js";
 import { AVal, avalAddCallback, cval, transact, type aval } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V2i } from "@aardworx/wombat.base";
 import {
-  Runtime, attachCanvas, runFrame, watchDeviceErrors,
+  Runtime, attachCanvas, runFrame, watchDeviceErrors, isGL,
   type AttachCanvasOptions,
 } from "@aardworx/wombat.rendering";
+import { requestWebGL2Device } from "@aardworx/wombat.rendering/webgl2";
 import { deviceErrorNote } from "./deviceErrorNote.js";
 import type {
   ClearValues,
@@ -147,6 +148,19 @@ export interface RenderControlProps {
    * mount and destroys it on dispose.
    */
   readonly device?: GPUDevice;
+  /**
+   * What the control draws with when it requests the device itself.
+   * `"auto"` (default): WebGPU where the browser has it, else WebGL2
+   * (wombat.rendering's WebGL2 backend: Linux browsers in their default
+   * configuration, Firefox). `"webgl2"` takes WebGL2 even where WebGPU
+   * exists; `"webgpu"` fails without it. A page can also set
+   * `globalThis.WOMBAT_BACKEND` before mounting (for tests of an app that
+   * does not pass the prop).
+   *
+   * On WebGL2 the canvas is not multisampled, transparency is WBOIT only
+   * and the screen-space frame passes are not available.
+   */
+  readonly backend?: "auto" | "webgpu" | "webgl2";
   /**
    * Existing Runtime. When omitted, one is constructed from the
    * device and disposed on unmount.
@@ -431,12 +445,23 @@ async function initialise(
   if (props.device !== undefined && !ignoreProvidedDevice) {
     device = props.device;
   } else {
-    if (!("gpu" in navigator)) {
-      throw new Error("RenderControl: navigator.gpu unavailable — WebGPU not enabled in this browser");
+    const forced = (globalThis as { WOMBAT_BACKEND?: string }).WOMBAT_BACKEND;
+    const backend = props.backend ?? (forced === "webgl2" || forced === "webgpu" ? forced : "auto");
+    let adapter: GPUAdapter | null = null;
+    if (backend !== "webgl2") {
+      if ("gpu" in navigator) adapter = await navigator.gpu.requestAdapter();
+      if (adapter === null && backend === "webgpu") {
+        throw new Error("gpu" in navigator
+          ? "RenderControl: no GPU adapter available"
+          : "RenderControl: navigator.gpu unavailable — WebGPU not enabled in this browser");
+      }
+      if (scope.isDisposed) return;
     }
-    const adapter = await navigator.gpu.requestAdapter();
-    if (adapter === null) throw new Error("RenderControl: no GPU adapter available");
-    if (scope.isDisposed) return;
+    if (adapter === null) {
+      // WebGL2: the device with the same interface over a WebGL2 context.
+      device = requestWebGL2Device({ label: "RenderControl" });
+      ownsDevice = true;
+    } else {
     // Raise the storage-buffer limits toward what the adapter supports.
     // The heap binds 4 arena views (+3 megacall, vertex-only) per stage,
     // so the WebGPU default of 8 leaves only 4 for user storage — an OIT
@@ -481,6 +506,7 @@ async function initialise(
     // device one frame in.
     (device as unknown as { __adapter?: GPUAdapter }).__adapter = adapter;
     ownsDevice = true;
+    }
   }
 
   // Device errors: logged (wombat.rendering) and shown over the canvas.
@@ -523,7 +549,8 @@ async function initialise(
     ...(props.attach ?? {}),
     ...(props.format !== undefined ? { format: props.format } : {}),
     ...(props.depthFormat !== undefined ? { depthFormat: props.depthFormat } : {}),
-    ...(props.sampleCount !== undefined ? { sampleCount: props.sampleCount } : {}),
+    // (WebGL2: the pick ids of a multisampled target are resolved by a compute pass there is no twin of)
+    ...(props.sampleCount !== undefined ? { sampleCount: isGL(device) ? 1 : props.sampleCount } : {}),
   });
   scope.onDispose(() => attachment.dispose());
 
