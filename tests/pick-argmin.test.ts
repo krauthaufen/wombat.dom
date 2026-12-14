@@ -43,12 +43,12 @@ describe("buildPickArgminWgsl", () => {
     expect(src).toContain("var pickTex: texture_2d<f32>");
     expect(src).toContain("var<uniform> params: Params");
     expect(src).toContain("var<storage, read> metadata: array<vec4<f32>>");
-    expect(src).toContain("var<storage, read_write> bestKey: array<atomic<u32>, 16>");
+    expect(src).toContain("var<storage, read_write> rowBest: array<vec2<u32>, 255>");
     expect(src).toContain("var<storage, read_write> result: Result");
   });
-  it("does the argmin via a lock-free atomicMin across workgroups", () => {
-    expect(src).toContain("@workgroup_size(256)");
-    expect(src).toContain("atomicMin(&bestKey");
+  it("does the argmin without atomics, a row of the disc an invocation", () => {
+    expect(src).toContain("@workgroup_size(64)");
+    expect(src).not.toMatch(/atomic<|atomicMin/);
     expect(src).toContain("fn findMin");
     expect(src).toContain("fn decode");
   });
