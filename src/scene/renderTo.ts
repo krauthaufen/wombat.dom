@@ -40,6 +40,7 @@ import {
 import {
   allocateFramebuffer,
   createFramebufferSignature,
+  type HeapStorage,
   type Runtime,
 } from "@aardworx/wombat.rendering";
 
@@ -106,6 +107,11 @@ export interface RenderSceneToOptions {
    *  it. Retrieve them with `colorTexture(name)`. */
   readonly extraColors?: Readonly<Record<string, GPUTextureFormat>>;
   readonly label?: string;
+  /** The heap arena the scene's draws allocate in (`createHeapStorage`).
+   *  Targets given the same one store what their scenes share once: two
+   *  cameras on one scene upload its geometry once. Default: an arena of
+   *  the target's own. Not used with `transparency`. */
+  readonly heapStorage?: HeapStorage;
 }
 
 export interface RenderSceneToResult {
@@ -332,7 +338,7 @@ export function renderSceneTo(
       initialState: initial,
       ...(opts.defaultEffect !== undefined ? { defaultEffect: opts.defaultEffect } : {}),
       ...(sceneClear !== undefined ? { clear: sceneClear } : {}),
-    }));
+    }), opts.heapStorage !== undefined ? { heapStorage: opts.heapStorage } : {});
     return {
       run: (token) => task.run(fbo.getValue(token), token),
       dispose: () => { task.dispose(); life.dispose(); },
@@ -393,6 +399,7 @@ export function renderToPickable(
     ...(pickClear !== undefined ? { clear: pickClear } : {}),
     colorAttachmentName: colorName,
     registry,
+    ...(opts.heapStorage !== undefined ? { heapStorage: opts.heapStorage } : {}),
   }), () => pickTexture.changed());
 
   const pick: IRenderPickContext = {

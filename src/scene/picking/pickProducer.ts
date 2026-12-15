@@ -15,7 +15,7 @@
 import { LoweringScope } from "../lifetime.js";
 import { AVal, HashMap, type AdaptiveToken, type aval } from "@aardworx/wombat.adaptive";
 import { V4f, type Trafo3d } from "@aardworx/wombat.base";
-import type { Runtime } from "@aardworx/wombat.rendering";
+import type { HeapStorage, Runtime } from "@aardworx/wombat.rendering";
 import type {
   ClearColor,
   ClearValues,
@@ -54,6 +54,8 @@ export interface PickProducerOptions {
    *  own. An offscreen target gives its own, which outlives the producers
    *  it makes (one per time it is acquired). */
   readonly registry?: PickRegistry;
+  /** The heap arena the scene's draws allocate in (see `RenderSceneToOptions.heapStorage`). Not used with transparency. */
+  readonly heapStorage?: HeapStorage;
 }
 
 export interface PickProducer {
@@ -151,7 +153,7 @@ export function createPickProducer(
         ...(opts.defaultEffect !== undefined ? { defaultEffect: opts.defaultEffect } : {}),
         clear: clearWithPick,
         picking: { registry },
-      }));
+      }), opts.heapStorage !== undefined ? { heapStorage: opts.heapStorage } : {});
 
   // GPU argmin pick path. A per-id metadata buffer (snap radius + mode,
   // folding active/noEvents) mirrors the registry; the argmin kernel
