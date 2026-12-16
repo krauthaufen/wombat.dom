@@ -65,7 +65,12 @@ function drain(cmds: ReturnType<typeof compileScene>): void {
       case "Rows": ASet.force(t.set.rows); return;
     }
   };
-  for (const c of AList.force(cmds).toArray()) if (c.kind === "Render") walk(c.tree);
+  // As the task: the base pass first, then the passes its evaluation found.
+  for (const c of AList.force(cmds).toArray()) {
+    if (c.kind !== "Passes") continue;
+    walk(c.base.tree);
+    for (const p of c.passes()) if (p !== c.base) walk(p.tree);
+  }
 }
 
 describe("Sg.delay scope lifetimes", () => {

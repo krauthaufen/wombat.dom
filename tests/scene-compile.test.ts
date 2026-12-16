@@ -10,7 +10,7 @@
 //
 // No real GPU here — RenderTree is a pure data structure.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { describe, expect, it } from "vitest";
 import { AList, AVal, HashMap, cval, transact, type aval } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V2i, V3d } from "@aardworx/wombat.base";
@@ -55,7 +55,7 @@ const fakeEffect2 = { id: "fakeEffect2" } as unknown as Effect;
 function singleRender(cmds: ReturnType<typeof compileScene>): RenderTree {
   const list = AVal.force(cmds.content);
   // ofList yields a single Render command unless `clear` is set.
-  const r = list.toArray().find(c => c.kind === "Render");
+  const r = __renderCommands(list.toArray())[0];
   if (r === undefined || r.kind !== "Render") throw new Error("no render command");
   return __basePassTree(r.tree);
 }
@@ -402,7 +402,7 @@ describe("compileScene — children", () => {
 // ---------------------------------------------------------------------------
 
 describe("compileScene — Clear", () => {
-  it("emits a Clear command before Render when `clear` is set", () => {
+  it("emits a Clear command before the passes when `clear` is set", () => {
     const cmds = compileScene(leaf(), {
       defaultEffect: fakeEffect,
       clear: { colors: HashMap.empty() } as never,
@@ -410,14 +410,14 @@ describe("compileScene — Clear", () => {
     const arr = AVal.force(cmds.content).toArray();
     expect(arr).toHaveLength(2);
     expect(arr[0]!.kind).toBe("Clear");
-    expect(arr[1]!.kind).toBe("Render");
+    expect(arr[1]!.kind).toBe("Passes");
   });
 
   it("omits Clear when not set", () => {
     const cmds = compileScene(leaf(), { defaultEffect: fakeEffect });
     const arr = AVal.force(cmds.content).toArray();
     expect(arr).toHaveLength(1);
-    expect(arr[0]!.kind).toBe("Render");
+    expect(arr[0]!.kind).toBe("Passes");
   });
 });
 

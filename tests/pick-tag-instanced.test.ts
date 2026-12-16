@@ -11,6 +11,7 @@ import { stage } from "@aardworx/wombat.shader";
 import { parseShader, type EntryRequest } from "@aardworx/wombat.shader/frontend";
 import { Tf32, Vec, type Type } from "@aardworx/wombat.shader/ir";
 import { Sg, compileScene, PickRegistry } from "../src/scene/index.js";
+import { __renderCommands } from "../src/scene/compile.js";
 
 const dummyDraw: DrawCall = {
   kind: "non-indexed",
@@ -85,7 +86,7 @@ describe("PickTag + instanced leaf + root handler", () => {
           Sg.unordered([tagged(41), tagged(42)]))));
     const cmds = compileScene(scene, { picking: { registry } });
     const list = AVal.force(cmds.content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: { kind: string } };
+    const render = __renderCommands(list.toArray())[0] as { tree: { kind: string } };
     forceTree(render.tree);
     expect(registry.size()).toBe(2);
     const tags = new Set<unknown>();
@@ -105,7 +106,7 @@ describe("bisect", () => {
         Sg.unordered([Sg.pickTag(7)(leaf())])));
     const cmds = compileScene(scene, { picking: { registry } });
     const list = AVal.force(cmds.content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: { kind: string } };
+    const render = __renderCommands(list.toArray())[0] as { tree: { kind: string } };
     forceTree(render.tree);
     expect(registry.size()).toBe(1);
     expect(registry.lookup(1)?.tag).toBe(7);
@@ -124,7 +125,7 @@ describe("bisect", () => {
       ]));
     const cmds = compileScene(scene, { picking: { registry } });
     const list = AVal.force(cmds.content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: { kind: string } };
+    const render = __renderCommands(list.toArray())[0] as { tree: { kind: string } };
     forceTree(render.tree);
     expect(registry.size()).toBe(1);
     expect(registry.lookup(1)?.tag).toBe(9);

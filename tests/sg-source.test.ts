@@ -17,6 +17,7 @@ import {
   withSgSource, sgSourceOf,
 } from "../src/scene/index.js";
 import { resetTemplates, stageNode } from "../src/scene/template.js";
+import { __renderCommands } from "../src/scene/compile.js";
 
 const dummyDraw: DrawCall = {
   kind: "non-indexed",
@@ -99,7 +100,7 @@ describe("withSgSource", () => {
     ] as never));
     const cmds = compileScene(scene, {});
     const list = AVal.force(cmds.content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: { kind: string } };
+    const render = __renderCommands(list.toArray())[0] as { tree: { kind: string } };
     const forceTree = (t: { kind: string }): void => {
       const a = t as unknown as { children?: unknown; tree?: unknown };
       switch (t.kind) {
@@ -132,7 +133,7 @@ describe("RenderObject.debugName", () => {
   // an attribute the leaf does not have): the stamped site and the effect.
   const leafRO = (scene: unknown): { debugName?: string } => {
     const cmds = compileScene(scene as never, {});
-    const render = AVal.force(cmds.content).toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: unknown };
+    const render = __renderCommands(AVal.force(cmds.content).toArray())[0] as { tree: unknown };
     const find = (t: unknown): { debugName?: string } | undefined => {
       const a = t as { kind: string; children?: unknown; tree?: unknown; object?: unknown };
       if (a.kind === "Leaf") return a.object as { debugName?: string };

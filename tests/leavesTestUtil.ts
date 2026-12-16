@@ -3,11 +3,11 @@ import { AVal } from "@aardworx/wombat.adaptive";
 import { materializeRow } from "@aardworx/wombat.rendering/core";
 import type { RenderObject, RenderTree } from "@aardworx/wombat.rendering/core";
 import { compileScene } from "../src/scene/index.js";
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 
 export function leavesOf(scene: unknown, opts: Parameters<typeof compileScene>[1] = {}): RenderObject[] {
   const cmds = compileScene(scene as never, opts);
-  const render = AVal.force(cmds.content).toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+  const render = __renderCommands(AVal.force(cmds.content).toArray())[0] as { tree: RenderTree };
   const out: RenderObject[] = [];
   const walk = (t: RenderTree): void => {
     if (t.kind === "Leaf") { out.push(t.object); return; }

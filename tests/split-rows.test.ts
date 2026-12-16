@@ -3,7 +3,7 @@
 // collection, a row set per plan; switches on the way are the row's flag
 // and their modes its membership.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AVal, ASet, HashMap, cset, cval, transact, type aval } from "@aardworx/wombat.adaptive";
 import { stage, type Effect } from "@aardworx/wombat.shader";
@@ -52,7 +52,7 @@ const content = <T>(s: unknown): T[] => [...(AVal.force((s as { content: never }
 /** The group's row sets (primary first) and its classic trees. */
 function lowered(scene: SgNode, opts: Parameters<typeof compileScene>[1] = {}): () => { sets: RowsTree[]; rows: RenderRow[]; classic: RenderTree[] } {
   const cmds = compileScene(scene, opts);
-  const render = AVal.force(cmds.content).toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+  const render = __renderCommands(AVal.force(cmds.content).toArray())[0] as { tree: RenderTree };
   const tree = __basePassTree(render.tree) as RenderTree & { kind: "Unordered" };
   return () => {
     const primary = tree.children.find((k) => k.kind === "Rows") as RowsTree;

@@ -6,7 +6,7 @@
 //   - the leaf's uniforms map carries `PickId`;
 //   - opts.picking absent → no behavioural change.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { describe, expect, it } from "vitest";
 import { AVal, HashMap, cval, transact } from "@aardworx/wombat.adaptive";
 import { stage, type Effect } from "@aardworx/wombat.shader";
@@ -78,7 +78,7 @@ function buildUserEffect(): Effect {
 
 function singleRender(cmds: ReturnType<typeof compileScene>): RenderTree {
   const list = AVal.force(cmds.content);
-  const r = list.toArray().find(c => c.kind === "Render");
+  const r = __renderCommands(list.toArray())[0];
   if (r === undefined || r.kind !== "Render") throw new Error("no render command");
   return __basePassTree(r.tree);
 }

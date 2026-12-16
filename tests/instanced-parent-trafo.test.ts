@@ -9,7 +9,7 @@ import { ElementType, IBuffer, materializeRow } from "@aardworx/wombat.rendering
 import { stage } from "@aardworx/wombat.shader";
 import { parseShader, type EntryRequest } from "@aardworx/wombat.shader/frontend";
 import { Tf32, Vec, type Type } from "@aardworx/wombat.shader/ir";
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { Sg, compileScene, __setRowLowering } from "../src/scene/index.js";
 import type { SgNode } from "../src/scene/sg.js";
 import { resetTemplates } from "../src/scene/template.js";
@@ -58,7 +58,7 @@ function modelOf(scene: ReturnType<typeof Sg.shader>, rows: boolean): Trafo3d {
   __setRowLowering(rows);
   try {
     const list = AVal.force(compileScene(scene).content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+    const render = __renderCommands(list.toArray())[0] as { tree: RenderTree };
     const found = leaves(__basePassTree(render.tree));
     expect(found.length).toBe(1);
     return AVal.force(found[0]!.object.uniforms.tryGet("ModelTrafo") as never) as Trafo3d;

@@ -5,7 +5,7 @@
 // subtrees and pick registrations either way — with rows of two plans, a
 // classic child, a split child, removals and re-additions.
 
-import { __basePassTree, __setFusedGroups } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree, __setFusedGroups } from "../src/scene/compile.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AVal, HashMap, cset, cval, transact } from "@aardworx/wombat.adaptive";
 import { stage, type Effect } from "@aardworx/wombat.shader";
@@ -77,7 +77,7 @@ function run(fused: boolean): unknown[] {
   const registry = new PickRegistry();
   const cmds = compileScene(Sg.shader(eff(), Sg.unordered(set)), { picking: { registry } });
   const tree = (): RenderTree => {
-    const render = AVal.force(cmds.content).toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+    const render = __renderCommands(AVal.force(cmds.content).toArray())[0] as { tree: RenderTree };
     return __basePassTree(render.tree);
   };
   const out: unknown[] = [];

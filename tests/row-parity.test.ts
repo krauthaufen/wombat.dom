@@ -4,7 +4,7 @@
 // plain and Instanced spines), register the same number of pick
 // scopes, and shadow parent scopes identically.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AVal, HashMap, type aval } from "@aardworx/wombat.adaptive";
 import { Trafo3d, V3d } from "@aardworx/wombat.base";
@@ -111,7 +111,7 @@ function lowerScene(rows: boolean): {
       Sg.unordered([child(1), child(2), child(3)])));
   const cmds = compileScene(scene, { picking: { registry } });
   const list = AVal.force(cmds.content);
-  const r = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+  const r = __renderCommands(list.toArray())[0] as { tree: RenderTree };
   return { leaves: leafObjects(__basePassTree(r.tree)), registrySize: registry.size() };
 }
 
@@ -134,7 +134,7 @@ describe("row lowering — formal parity vs classic", () => {
           Sg.unordered([child(1), child(2)])));
       const cmds = compileScene(scene, { picking: { registry }, injectUniforms: inject });
       const list = AVal.force(cmds.content);
-      const r = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+      const r = __renderCommands(list.toArray())[0] as { tree: RenderTree };
       return leafObjects(__basePassTree(r.tree));
     };
     const classic = lower(false);
@@ -208,7 +208,7 @@ describe("row lowering — constant scopes inside a row", () => {
     const scene = Sg.shader(eff, Sg.unordered([row(1), row(2), row(3)]));
     const cmds = compileScene(scene, { picking: { registry } });
     const list = AVal.force(cmds.content);
-    const r = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+    const r = __renderCommands(list.toArray())[0] as { tree: RenderTree };
     return leafObjects(__basePassTree(r.tree));
   };
   const matrix = (leaf: RenderTree & { kind: "Leaf" }, name: string): number[] =>
@@ -254,7 +254,7 @@ describe("ViewLightLocation — the light in view space", () => {
     const scene = Sg.shader(eff, Sg.view(AVal.constant(view), lit));
     const cmds = compileScene(scene, { picking: { registry } });
     const list = AVal.force(cmds.content);
-    const r = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+    const r = __renderCommands(list.toArray())[0] as { tree: RenderTree };
     return leafObjects(__basePassTree(r.tree));
   };
   const lightOf = (l: RenderTree & { kind: "Leaf" }): number[] => {

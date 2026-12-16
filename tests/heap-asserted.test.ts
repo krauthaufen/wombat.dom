@@ -4,7 +4,7 @@
 // `markHostBufferAVal`); anything else must NOT assert and keeps
 // the reactive predicate.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AVal, HashMap, cval } from "@aardworx/wombat.adaptive";
 import { stage, type Effect } from "@aardworx/wombat.shader";
@@ -69,7 +69,7 @@ function eff(): Effect {
 function loweredLeaves(scene: ReturnType<typeof Sg.shader>): RenderObject[] {
   const cmds = compileScene(scene, {});
   const list = AVal.force(cmds.content);
-  const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+  const render = __renderCommands(list.toArray())[0] as { tree: RenderTree };
   const out: RenderObject[] = [];
   const walk = (t: RenderTree): void => {
     if (t.kind === "Leaf") { out.push(t.object); return; }

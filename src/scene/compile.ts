@@ -36,7 +36,7 @@
 import { enqueueIdle, idleRegistration } from "./idleRegistration.js";
 import {
   AList, ASet, AVal, AdaptiveObject,
-  HashMap, clist, transactIfNecessary,
+  HashMap,
   AbstractReader, IndexListDelta, ElementSet, ElementRemove,
   Cache, HashSetDelta, SetOperation,
   type alist, type aset, type aval,
@@ -50,7 +50,7 @@ import { isDerivedRule } from "@aardworx/wombat.rendering/runtime";
 import * as RenderingRuntime from "@aardworx/wombat.rendering/runtime";
 import type {
   BlendState, BufferView,
-  Command, ClearValues, DepthBiasState, DepthState, DrawCall,
+  Command, PassesCommand, RenderCommand, ClearValues, DepthBiasState, DepthState, DrawCall,
   IAttributeProvider, IBuffer, IFramebuffer, ISampler, ITexture, IUniformProvider,
   PipelineState, PlainRasterizerState, RasterizerState, RenderObject,
   StencilState, Topology,
@@ -175,8 +175,9 @@ export interface PickingOptions {
 
 /**
  * Compile a scene-graph tree into the `alist<Command>` that
- * `Runtime.compile` consumes. Returns one `Render` command per render
- * pass in use, in pass order (and optionally one `Clear` ahead of them). The framebuffer is no longer
+ * `Runtime.compile` consumes. Returns one `Passes` command, which gives one
+ * `Render` command per render pass in use, in pass order (and optionally
+ * one `Clear` ahead of it). The framebuffer is no longer
  * part of the Command — it's supplied at `task.run(framebuffer, token)`.
  */
 export function compileScene(
@@ -196,16 +197,15 @@ export function compileScene(
   const { value: passes, dispose } = collect(opts.picking?.registry, () =>
     new PassSplit(sg, initial, opts).build());
   opts.lifetime?.onDispose(dispose);
-  // ONE `Render` COMMAND PER PASS, in pass order. Inside a Render command
-  // the renderer draws a SET of objects: it promises no order between them
-  // (its batched objects are drawn before the others, whatever their place
-  // in the tree), so an order that matters — one pass after another — is
-  // an order of commands. With all passes in one command an overlay pass
-  // of batched lines was drawn BEFORE the base pass's fullscreen composite.
-  const renders = AList.map((tree: RenderTree): Command =>
-    _linearTrees.has(tree) ? { kind: "Render", tree, linear: true } : { kind: "Render", tree }, passes);
-  if (opts.clear === undefined) return renders;
-  return AList.append(AList.ofList<Command>([{ kind: "Clear", values: opts.clear }]), renders);
+  // ONE `Render` COMMAND PER PASS, in pass order, inside one `Passes`
+  // command. Inside a Render command the renderer draws a SET of objects:
+  // it promises no order between them (its batched objects are drawn before
+  // the others, whatever their place in the tree), so an order that matters
+  // — one pass after another — is an order of commands. With all passes in
+  // one command an overlay pass of batched lines was drawn BEFORE the base
+  // pass's fullscreen composite.
+  if (opts.clear === undefined) return AList.ofArray<Command>([passes]);
+  return AList.ofArray<Command>([{ kind: "Clear", values: opts.clear }, passes]);
 }
 
 /** Does a staged template's key contain a `Pass` scope? Kinds are
@@ -239,25 +239,28 @@ interface LowerOptions extends CompileSceneOptions {
  * pass that first appears at runtime — inside an adaptive subtree, or
  * because the model changed a subtree's pass — is drawn, in order.
  *
- * Reports made while the scene is being evaluated are applied right
- * after that evaluation (`AdaptiveObject.runAfterEvaluate`, a
- * transaction), so a pass first met during a frame is drawn from the
- * next one. `Pass` scopes reachable from the root through CONSTANT
- * structure only (scopes, constant groups and adaptive values) are
- * known at compile time and drawn from the first frame; those behind an
- * adaptive container or an `Sg.delay` creator follow one evaluation
- * later.
+ * Which passes exist is no adaptive value of its own: it follows from the
+ * base lowering's evaluation. The scene compiles to ONE `Passes` command.
+ * The render task brings the base pass's scene up to date first (that is
+ * the evaluation that lowers adaptive subtrees and so reports their
+ * `Pass` scopes), then asks `passes()`: there the lowerings are brought
+ * in line with the reports (a new pass lowered, one nobody names any more
+ * released) and the `Render` commands come back in pass order. So a pass
+ * first met in a frame is drawn in that frame, in order, and nothing is
+ * marked or deferred. `Pass` scopes reachable from the root through
+ * CONSTANT structure only are known at compile time.
  */
 class PassSplit {
   private readonly _base: number;
   /** Lowered `Pass` scopes per pass (base lowering only). */
   private readonly _counts = new Map<number, number>();
-  /** Passes with a lowering: the list entry and its release. */
-  private readonly _lowered = new Map<number, { index: Index; dispose: () => void }>();
+  /** Passes with a lowering: their command (one object for the lowering's
+   *  life: the task keeps its scene by it) and its release. */
+  private readonly _lowered = new Map<number, { cmd: RenderCommand; dispose: () => void }>();
   /** Passes a scope declared linear (`Sg.linearPass`) before they were lowered. */
   private readonly _linear = new Set<number>();
-  private _list: clist<RenderTree> | undefined = undefined;
-  private _scheduled = false;
+  /** The commands in pass order, as last given; undefined: to be listed again. */
+  private _ordered: readonly RenderCommand[] | undefined = undefined;
   private _disposed = false;
 
   constructor(
@@ -269,8 +272,8 @@ class PassSplit {
   }
 
   /** Lowers the base pass and the passes known at compile time; returns
-   *  the per-pass trees in pass order. Runs inside compileScene's root `collect`. */
-  build(): alist<RenderTree> {
+   *  their `Passes` command. Runs inside compileScene's root `collect`. */
+  build(): PassesCommand {
     const user = this._opts.passFilter;
     const passes = new Set<number>();
     seedConstantPasses(this._sg, passes, this._linear);
@@ -284,25 +287,9 @@ class PassSplit {
     } as LowerOptions);
     // Released first (releases run in reverse): later reports are moot.
     own(() => this._dispose());
-    const ordinals = [...this._counts.keys()].filter((p) => this._counts.get(p)! > 0);
-    ordinals.push(base);
-    ordinals.sort((a, b) => a - b);
-    const trees: RenderTree[] = [];
-    const lowered: { p: number; dispose: () => void }[] = [];
-    for (const p of ordinals) {
-      if (p === base) { trees.push(baseTree); lowered.push({ p, dispose: NOOP_DISPOSE }); continue; }
-      const c = this._lowerPass(p);
-      trees.push(c.tree);
-      lowered.push({ p, dispose: c.dispose });
-    }
-    const list = clist<RenderTree>(trees);
-    let i = 0;
-    for (const [index] of list.value.toArrayIndexed()) {
-      const e = lowered[i++]!;
-      this._lowered.set(e.p, { index, dispose: e.dispose });
-    }
-    this._list = list;
-    return list;
+    const baseCmd: RenderCommand = { kind: "Render", tree: baseTree };
+    this._lowered.set(base, { cmd: baseCmd, dispose: NOOP_DISPOSE });
+    return { kind: "Passes", base: baseCmd, passes: () => this._passes() };
   }
 
   /** A lowered `Pass` scope of the base lowering; held until the
@@ -310,12 +297,13 @@ class PassSplit {
   report(pass: number, linear: boolean): void {
     if (!this._wanted(pass)) return;
     if (linear) this._linear.add(pass);
-    this._counts.set(pass, (this._counts.get(pass) ?? 0) + 1);
-    if (this._counts.get(pass) === 1 && !this._lowered.has(pass)) this._schedule();
+    const n = (this._counts.get(pass) ?? 0) + 1;
+    this._counts.set(pass, n);
+    if (n === 1) this._ordered = undefined;
     own(() => {
-      const n = this._counts.get(pass)! - 1;
-      this._counts.set(pass, n);
-      if (n === 0 && this._lowered.has(pass)) this._schedule();
+      const left = this._counts.get(pass)! - 1;
+      this._counts.set(pass, left);
+      if (left === 0) this._ordered = undefined;
     });
   }
 
@@ -327,54 +315,54 @@ class PassSplit {
     return user === undefined || user(pass);
   }
 
-  private _lowerPass(pass: number): LoweredChild {
+  private _lowerPass(pass: number): { cmd: RenderCommand; dispose: () => void } {
     const user = this._opts.passFilter;
     const passFilter = user === undefined ? (rp: number) => rp === pass : (rp: number) => rp === pass && user(rp);
     const { value: tree, dispose } = collect(this._opts.picking?.registry, () =>
       lower(this._sg, this._state, { ...this._opts, passFilter }));
-    if (this._linear.has(pass)) _linearTrees.add(tree);
-    return { tree, dispose };
+    return { cmd: this._linear.has(pass) ? { kind: "Render", tree, linear: true } : { kind: "Render", tree }, dispose };
   }
 
-  private _schedule(): void {
-    // While `build` runs, the list is built from the counts afterwards.
-    if (this._scheduled || this._list === undefined) return;
-    this._scheduled = true;
-    AdaptiveObject.runAfterEvaluate(() => this._sync());
-  }
-
-  private _sync(): void {
-    this._scheduled = false;
-    const list = this._list;
-    if (this._disposed || list === undefined) return;
-    transactIfNecessary(() => {
-      for (const [p, e] of [...this._lowered]) {
-        if (p === this._base || (this._counts.get(p) ?? 0) > 0) continue;
-        this._lowered.delete(p);
-        list.remove(e.index);
-        e.dispose();
-      }
-      for (const [p, n] of this._counts) {
-        if (n <= 0) { this._counts.delete(p); continue; }
-        if (this._lowered.has(p)) continue;
-        let pos = 0;
-        for (const q of this._lowered.keys()) if (q < p) pos++;
-        const c = this._lowerPass(p);
-        this._lowered.set(p, { index: list.insertAt(pos, c.tree), dispose: c.dispose });
-      }
-    });
+  /** The `Render` commands in pass order, the lowerings brought in line
+   *  with the reports first. The task asks right after the base pass's
+   *  scene is up to date, so the reports of this frame are in. */
+  private _passes(): readonly RenderCommand[] {
+    if (this._ordered !== undefined) return this._ordered;
+    if (this._disposed) return (this._ordered = []);
+    for (const [p, e] of [...this._lowered]) {
+      if (p === this._base || (this._counts.get(p) ?? 0) > 0) continue;
+      this._lowered.delete(p);
+      e.dispose();
+    }
+    for (const [p, n] of [...this._counts]) {
+      if (n <= 0) { this._counts.delete(p); continue; }
+      if (!this._lowered.has(p)) this._lowered.set(p, this._lowerPass(p));
+    }
+    const ordinals = [...this._lowered.keys()].sort((a, b) => a - b);
+    return (this._ordered = ordinals.map((p) => this._lowered.get(p)!.cmd));
   }
 
   private _dispose(): void {
     this._disposed = true;
+    this._ordered = undefined;
     for (const [p, e] of this._lowered) if (p !== this._base) e.dispose();
     this._lowered.clear();
   }
 }
 
 const _passRoots = new WeakMap<RenderTree, RenderTree>();
-/** The trees of linear passes: their `Render` commands draw through the frame's sRGB views. */
-const _linearTrees = new WeakSet<RenderTree>();
+
+/** TEST-ONLY: the `Render` commands of a compiled scene as the task draws
+ *  them now: a `Passes` command's, in pass order. (The task evaluates the
+ *  base pass first; a test of a pass that appears at runtime does too.) */
+export function __renderCommands(cmds: Iterable<Command>): RenderCommand[] {
+  const out: RenderCommand[] = [];
+  for (const c of cmds) {
+    if (c.kind === "Render") out.push(c);
+    else if (c.kind === "Passes") out.push(...c.passes());
+  }
+  return out;
+}
 
 /** TEST-ONLY: the base pass's lowering inside a compiled scene's
  *  pass-ordered root (the root itself for any other tree). */

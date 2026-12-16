@@ -40,6 +40,7 @@ const fakeEffect = { id: "FX" } as never;
 
 import { collectSgChildren } from "../src/scene/index.js";
 import type { VNode } from "../src/vnode.js";
+import { __renderCommands } from "../src/scene/compile.js";
 
 function compileToObjects(input: import("../src/scene/index.js").SgNode | VNode): RenderObject[] {
   const node = (input as { _tag?: string })._tag !== undefined
@@ -47,10 +48,7 @@ function compileToObjects(input: import("../src/scene/index.js").SgNode | VNode)
     : (input as import("../src/scene/index.js").SgNode);
   const out: RenderObject[] = [];
   const cmds = compileScene(node, { defaultEffect: fakeEffect });
-  for (const cmd of AVal.force(cmds.content)) {
-    if (cmd.kind !== "Render") continue;
-    walk(cmd.tree, out);
-  }
+  for (const cmd of __renderCommands(AVal.force(cmds.content))) walk(cmd.tree, out);
   return out;
 }
 

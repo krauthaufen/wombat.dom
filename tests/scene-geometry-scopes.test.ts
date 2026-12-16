@@ -15,6 +15,7 @@ import type {
   BufferView, DrawCall, RenderObject, RenderTree,
 } from "@aardworx/wombat.rendering/core";
 import { ElementType } from "@aardworx/wombat.rendering/core";
+import { __renderCommands } from "../src/scene/compile.js";
 
 const draw: DrawCall = { kind: "non-indexed", vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0 };
 function bv(name: string): BufferView {
@@ -34,10 +35,7 @@ function compile(node: SgNode | import("../src/vnode.js").VNode): RenderObject[]
     : (node as SgNode);
   const cmds = compileScene(sg, { defaultEffect: fakeEffect });
   const out: RenderObject[] = [];
-  for (const c of AVal.force(cmds.content)) {
-    if (c.kind !== "Render") continue;
-    walk(c.tree, out);
-  }
+  for (const c of __renderCommands(AVal.force(cmds.content))) walk(c.tree, out);
   return out;
 }
 

@@ -3,7 +3,7 @@
 // avals. Two children alike but for their own reactive DepthTest drew both with the first one's compare: a disc drawn
 // twice, full where nothing is in front of it and faint where something is, lost its faint draw.
 
-import { __basePassTree } from "../src/scene/compile.js";
+import { __renderCommands, __basePassTree } from "../src/scene/compile.js";
 import { beforeEach, describe, expect, it } from "vitest";
 import { AVal, HashMap, cval } from "@aardworx/wombat.adaptive";
 import { stage, type Effect } from "@aardworx/wombat.shader";
@@ -71,7 +71,7 @@ function comparesOf(tree: RenderTree): string[] {
 }
 
 function drawnCompares(scene: Parameters<typeof compileScene>[0]): string[] {
-  const render = AVal.force(compileScene(scene, {}).content).toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: RenderTree };
+  const render = __renderCommands(AVal.force(compileScene(scene, {}).content).toArray())[0] as { tree: RenderTree };
   return comparesOf(__basePassTree(render.tree));
 }
 

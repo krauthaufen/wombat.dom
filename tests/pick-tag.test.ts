@@ -13,6 +13,7 @@ import { Tf32, Vec, type Type } from "@aardworx/wombat.shader/ir";
 
 import { Sg, compileScene, PickRegistry } from "../src/scene/index.js";
 import { stageNode, resetTemplates } from "../src/scene/template.js";
+import { __renderCommands } from "../src/scene/compile.js";
 
 const dummyDraw: DrawCall = {
   kind: "non-indexed",
@@ -65,7 +66,7 @@ describe("Sg.PickTag", () => {
     // registration happens lazily when the group's children set is
     // pulled (as the renderer would) — force the tree once.
     const list = AVal.force(cmds.content);
-    const render = list.toArray().find((c: { kind: string }) => c.kind === "Render") as { tree: unknown };
+    const render = __renderCommands(list.toArray())[0] as { tree: unknown };
     const forceTree = (t: { kind: string }): void => {
       const a = t as unknown as {
         children?: unknown; tree?: { getValue?: unknown };

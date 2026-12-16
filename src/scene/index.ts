@@ -59,6 +59,7 @@ export {
   compileScene,
   __setRowLowering,
   __basePassTree,
+  __renderCommands,
   type CompileSceneOptions,
 } from "./compile.js";
 export { markHostBufferAVal, isMarkedHostBufferAVal, markHeapSafeDrawAVal } from "./hostBuffers.js";
