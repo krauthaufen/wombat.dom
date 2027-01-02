@@ -599,6 +599,44 @@ export function sdfTextDepth(scope: SgScopeProps | undefined): {
   };
 }
 
+/**
+ * What `make` takes from a glyph cache, made once for the glyphs it holds:
+ * the texts of a font draw from the same avals, by which the heap shares
+ * their memory. A new glyph makes the next text's anew; the texts before it
+ * keep theirs, whose glyph ranges stay valid.
+ */
+export function perGlyphs<T>(make: (cache: GlyphCache) => T): (cache: GlyphCache) => T {
+  const made = new WeakMap<GlyphCache, { vertices: number; tables: T }>();
+  return (cache) => {
+    let last = made.get(cache);
+    if (last?.vertices !== cache.totalVertexCount) {
+      last = { vertices: cache.totalVertexCount, tables: make(cache) };
+      made.set(cache, last);
+    }
+    return last.tables;
+  };
+}
+
+/** The atlases all leaves of all texts share; a leaf differs in its instance
+ *  offsets and its draw range (firstIndex, indexCount, baseVertex). */
+const sdfTables = perGlyphs((cache) => {
+  const STRIDE_BYTES = GLYPH_FLOATS_PER_VERTEX * 4;
+  // Per-glyph vertex attribute views — same buffer, different offsets.
+  const buffer = AVal.constant(IBuffer.fromHost(cache.vertexBuffer()));
+  const indices: BufferView = { buffer: AVal.constant(IBuffer.fromHost(cache.sdfIndexBuffer())), elementType: ElementType.U32 };
+  return {
+    vertexAttributes: HashMap.empty<string, BufferView>()
+      .add("a_pos",     { buffer, elementType: ElementType.V2f, offset: 0,  stride: STRIDE_BYTES })
+      .add("a_klmKind", { buffer, elementType: ElementType.V4f, offset: 8,  stride: STRIDE_BYTES })
+      .add("a_lensCands", { buffer, elementType: ElementType.V3f, offset: 24, stride: STRIDE_BYTES }),
+    indices,
+    storageBuffers: HashMap.empty<string, aval<IBuffer>>()
+      .add("tris", AVal.constant<IBuffer>(IBuffer.fromHost(cache.trianglePackedBuffer())))
+      .add("bandCandOffsets", AVal.constant<IBuffer>(IBuffer.fromHost(cache.bandCandOffsetBuffer())))
+      .add("bandCandIndices", AVal.constant<IBuffer>(IBuffer.fromHost(cache.bandCandIndexBuffer()))),
+  };
+});
+
 export function buildSdfTextScene(args: SdfTextArgs): SgNode {
   const { font, text, align, kerning, cache, color, aaWidth } = args;
   const debug = args.debug ?? AVal.constant(0);
@@ -629,46 +667,13 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
     group.insts.push(cx, by);
   }
 
-  // Snapshot the cache's atlases. Shared across all per-glyph leaves
-  // in this run; each leaf differs only in the per-instance offset
-  // buffer and the (firstIndex, indexCount, baseVertex) draw range.
-  const interleaved = cache.vertexBuffer();
-  const sdfIndices  = cache.sdfIndexBuffer();
-  const triPacked   = cache.trianglePackedBuffer();
-
-  const totalVerts = interleaved.length / GLYPH_FLOATS_PER_VERTEX;
-  const STRIDE_BYTES = GLYPH_FLOATS_PER_VERTEX * 4;
-  void totalVerts;
-
-  const vertBuf = IBuffer.fromHost(interleaved);
-  const idxBuf  = IBuffer.fromHost(sdfIndices);
-  const triBuf  = IBuffer.fromHost(triPacked);
-
-  // Per-glyph vertex attribute views — same buffer, different offsets.
-  const vertBufAval = AVal.constant(vertBuf);
-  const vertexAttrs = HashMap.empty<string, BufferView>()
-    .add("a_pos",     { buffer: vertBufAval, elementType: ElementType.V2f, offset: 0,  stride: STRIDE_BYTES })
-    .add("a_klmKind", { buffer: vertBufAval, elementType: ElementType.V4f, offset: 8,  stride: STRIDE_BYTES })
-    .add("a_lensCands", { buffer: vertBufAval, elementType: ElementType.V3f, offset: 24, stride: STRIDE_BYTES });
-
-  const candOffBuf = IBuffer.fromHost(cache.bandCandOffsetBuffer());
-  const candIdxBuf = IBuffer.fromHost(cache.bandCandIndexBuffer());
-  const storageBuffers = HashMap.empty<string, aval<IBuffer>>()
-    .add("tris", AVal.constant<IBuffer>(triBuf))
-    .add("bandCandOffsets", AVal.constant<IBuffer>(candOffBuf))
-    .add("bandCandIndices", AVal.constant<IBuffer>(candIdxBuf));
+  const tables = sdfTables(cache);
 
   const effect = facing ? buildSdfTextFacingEffect() : buildSdfTextEffect();
 
   const colorAval: aval<V4f> = color;
 
   const leafChildren: SgNode[] = [];
-  // Whole SDF index buffer view shared across leaves; per-glyph slice
-  // lives in the DrawCall's firstIndex / indexCount.
-  const sharedIndexBV: BufferView = {
-    buffer: AVal.constant(idxBuf),
-    elementType: ElementType.U32,
-  };
   for (const [, { rec, insts }] of groups) {
     const instCount = insts.length / 2;
     const instArr = new Float32Array(insts);
@@ -684,11 +689,11 @@ export function buildSdfTextScene(args: SdfTextArgs): SgNode {
       firstInstance: 0,
     };
     leafChildren.push((Sg.leaf({
-      vertexAttributes: vertexAttrs,
+      vertexAttributes: tables.vertexAttributes,
       instanceAttributes: instanceAttrs,
-      indices: sharedIndexBV,
+      indices: tables.indices,
       drawCall: AVal.constant<DrawCall>(drawCall),
-      storageBuffers,
+      storageBuffers: tables.storageBuffers,
     })));
   }
 

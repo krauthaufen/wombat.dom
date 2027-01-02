@@ -73,7 +73,7 @@ import type { VNode } from "../vnode.js";
 import { Sg, depthByProjection } from "./constructors.js";
 import type { SgNode } from "./sg.js";
 import type { SgScopeProps, SgNamespace } from "./constructors.js";
-import { buildSdfTextScene } from "./text-sdf.js";
+import { buildSdfTextScene, perGlyphs } from "./text-sdf.js";
 import type { f32 } from "@aardworx/wombat.shader/types";
 void (null as unknown as f32);
 
@@ -532,6 +532,47 @@ export function SgText(
   return Sg({ ...(outer as object), children: [plate, glyphs] } as never);
 }
 
+/** The atlas all leaves of all texts share: the glyphs' vertices, and their
+ *  indices or, for wireframe, the edges of their triangles. */
+const tablesWith = (indicesOf: (cache: GlyphCache) => Uint32Array) => perGlyphs((cache) => {
+  const interleaved = cache.vertexBuffer();
+  const totalVerts = interleaved.length / GLYPH_FLOATS_PER_VERTEX;
+  const positions = new Float32Array(totalVerts * 2);
+  const klmKinds  = new Float32Array(totalVerts * 4);
+  const STRIDE = GLYPH_FLOATS_PER_VERTEX;
+  for (let i = 0; i < totalVerts; i++) {
+    positions[i * 2 + 0] = interleaved[i * STRIDE + 0]!;
+    positions[i * 2 + 1] = interleaved[i * STRIDE + 1]!;
+    klmKinds[i * 4 + 0]  = interleaved[i * STRIDE + 2]!;
+    klmKinds[i * 4 + 1]  = interleaved[i * STRIDE + 3]!;
+    klmKinds[i * 4 + 2]  = interleaved[i * STRIDE + 4]!;
+    klmKinds[i * 4 + 3]  = interleaved[i * STRIDE + 5]!;
+  }
+  const indices: BufferView = { buffer: AVal.constant(IBuffer.fromHost(indicesOf(cache))), elementType: ElementType.U32 };
+  return {
+    vertexAttributes: HashMap.empty<string, BufferView>()
+      .add("a_localPos", { buffer: AVal.constant(IBuffer.fromHost(positions)), elementType: ElementType.V2f })
+      .add("a_klmKind",  { buffer: AVal.constant(IBuffer.fromHost(klmKinds)), elementType: ElementType.V4f }),
+    indices,
+  };
+});
+const pathTables = tablesWith((cache) => cache.indexBuffer());
+// For wireframe, expand each triangle (3 indices) into 3 line
+// segments (6 indices: a,b, b,c, c,a). Per-glyph drawcall ranges
+// map firstIndex/indexCount × 2 to address the line-list buffer.
+const wireTables = tablesWith((cache) => {
+  const indices = cache.indexBuffer();
+  const wireIndices = new Uint32Array(indices.length * 2);
+  for (let t = 0; t < indices.length; t += 3) {
+    const a = indices[t]!, b = indices[t + 1]!, c = indices[t + 2]!;
+    const w = t * 2;
+    wireIndices[w + 0] = a; wireIndices[w + 1] = b;
+    wireIndices[w + 2] = b; wireIndices[w + 3] = c;
+    wireIndices[w + 4] = c; wireIndices[w + 5] = a;
+  }
+  return wireIndices;
+});
+
 function textNode(
   props: SgTextProps & SgScopeProps,
 ): SgNode {
@@ -594,47 +635,7 @@ function textNode(
     entry.offsets.push(g.y * emScale);
   }
 
-  // Snapshot the cache's atlas. Shared across all per-glyph leaves
-  // in this run: same vbo / ibo, sliced by per-leaf draw call
-  // (firstIndex / baseVertex / indexCount).
-  const interleaved = cache.vertexBuffer();
-  const indices = cache.indexBuffer();
-  const totalVerts = interleaved.length / GLYPH_FLOATS_PER_VERTEX;
-  const positions = new Float32Array(totalVerts * 2);
-  const klmKinds  = new Float32Array(totalVerts * 4);
-  const STRIDE = GLYPH_FLOATS_PER_VERTEX;
-  for (let i = 0; i < totalVerts; i++) {
-    positions[i * 2 + 0] = interleaved[i * STRIDE + 0]!;
-    positions[i * 2 + 1] = interleaved[i * STRIDE + 1]!;
-    klmKinds[i * 4 + 0]  = interleaved[i * STRIDE + 2]!;
-    klmKinds[i * 4 + 1]  = interleaved[i * STRIDE + 3]!;
-    klmKinds[i * 4 + 2]  = interleaved[i * STRIDE + 4]!;
-    klmKinds[i * 4 + 3]  = interleaved[i * STRIDE + 5]!;
-  }
-  const posBuf = IBuffer.fromHost(positions);
-  const klmBuf = IBuffer.fromHost(klmKinds);
-  // For wireframe, expand each triangle (3 indices) into 3 line
-  // segments (6 indices: a,b, b,c, c,a). Per-glyph drawcall ranges
-  // map firstIndex/indexCount × 2 to address the line-list buffer.
-  const wireIndices = wireframe ? new Uint32Array(indices.length * 2) : undefined;
-  if (wireIndices !== undefined) {
-    for (let t = 0; t < indices.length; t += 3) {
-      const a = indices[t]!, b = indices[t + 1]!, c = indices[t + 2]!;
-      const w = t * 2;
-      wireIndices[w + 0] = a; wireIndices[w + 1] = b;
-      wireIndices[w + 2] = b; wireIndices[w + 3] = c;
-      wireIndices[w + 4] = c; wireIndices[w + 5] = a;
-    }
-  }
-  const idxBuf = IBuffer.fromHost(wireframe ? wireIndices! : indices);
-
-  const vertexAttrs = HashMap.empty<string, BufferView>()
-    .add("a_localPos", { buffer: AVal.constant(posBuf), elementType: ElementType.V2f })
-    .add("a_klmKind",  { buffer: AVal.constant(klmBuf), elementType: ElementType.V4f });
-  const indexBV: BufferView = {
-    buffer: AVal.constant(idxBuf),
-    elementType: ElementType.U32,
-  };
+  const tables = (wireframe ? wireTables : pathTables)(cache);
 
   // One `<Sg.Leaf>` per unique glyph in the run; all share the
   // atlas vbo / ibo and differ only in the per-instance offsets and
@@ -661,9 +662,9 @@ function textNode(
     };
     leafChildren.push(
       (Sg.leaf({
-        vertexAttributes: vertexAttrs,
+        vertexAttributes: tables.vertexAttributes,
         instanceAttributes: instAttrs,
-        indices: indexBV,
+        indices: tables.indices,
         drawCall: AVal.constant<DrawCall>(draw),
       })),
     );
